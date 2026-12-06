@@ -1,0 +1,24 @@
+{
+  "name": "agy-codex-bridge",
+  "version": "0.4.0",
+  "description": "Zero-dependency local screenless Codex <-> Antigravity bridge plugin with multi-turn FIFO queueing, standalone notify_codex three-state upstream notifications, Stop Hook gatekeeper, live progress heartbeats, 1-to-1 session pairing, global Sidebar console + Aux Pane Web UI, and one-click dual-end installer.",
+  "type": "module",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/MOLUOGH/agy-codex-bridge.git"
+  },
+  "homepage": "https://github.com/MOLUOGH/agy-codex-bridge#readme",
+  "bugs": {
+    "url": "https://github.com/MOLUOGH/agy-codex-bridge/issues"
+  },
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "scripts": {
+    "test": "node --test",
+    "build-release": "node ./scripts/build-release.mjs",
+    "install-plugin": "node ./scripts/install.mjs",
+    "uninstall-plugin": "node ./scripts/uninstall.mjs"
+  }
+}

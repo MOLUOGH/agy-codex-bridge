@@ -1,0 +1,30 @@
+{
+  "command": "node",
+  "args": [
+    "main.mjs"
+  ],
+  "env": {
+    "AGY_CODEX_BRIDGE_VERSION": "0.4.0",
+    "NODE_NO_WARNINGS": "1",
+    "NODE_USE_ENV_PROXY": "0"
+  },
+  "restart_policy": "always",
+  "display_name": "Codex Bridge",
+  "description": "Local screenless Codex <-> Antigravity bridge dispatcher, global sidebar console, and conversation Aux Pane.",
+  "has_web_ui": true,
+  "ui_config": {
+    "display_name": "Codex Bridge",
+    "views": [
+      {
+        "path": "/",
+        "entrypoint": "SIDECAR_UI_ENTRYPOINT_AUX_PANE",
+        "title": "Codex Bridge"
+      },
+      {
+        "path": "/sidebar",
+        "entrypoint": "SIDECAR_UI_ENTRYPOINT_SIDEBAR",
+        "title": "Codex Bridge"
+      }
+    ]
+  }
+}

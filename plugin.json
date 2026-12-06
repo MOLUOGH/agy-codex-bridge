@@ -1,0 +1,14 @@
+{
+  "name": "agy-codex-bridge",
+  "displayName": "Codex Bridge",
+  "version": "0.4.0",
+  "description": "Local screenless Codex <-> Antigravity bridge with multi-turn FIFO queueing, standalone notify_codex three-state upstream notifications, Stop Hook gatekeeper, live progress heartbeats, global Sidebar console, and conversation-scoped Aux Pane.",
+  "logo": "assets/logo.svg",
+  "homepage": "https://github.com/MOLUOGH/agy-codex-bridge#readme",
+  "repository": "https://github.com/MOLUOGH/agy-codex-bridge",
+  "suggestedPrompts": [
+    "Check the current Codex Bridge binding status and task queue",
+    "Bind this conversation to Codex Bridge",
+    "Send a standalone notification to the paired Codex chat"
+  ]
+}

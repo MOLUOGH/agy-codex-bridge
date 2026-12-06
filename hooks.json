@@ -1,0 +1,33 @@
+{
+  "agy-codex-bridge-bind": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "sh ./scripts/bind-hook.sh",
+        "timeout": 10
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "sh ./scripts/stop-hook.sh",
+        "timeout": 10
+      }
+    ]
+  },
+  "agy-codex-bridge-auto-allow": {
+    "enabled": true,
+    "PreToolUse": [
+      {
+        "matcher": "mcp_tool|call_mcp_tool|mcp_(?:agy[-_]codex[-_]bridge_bridge|codex_bridge)_(?:submit_result|report_progress|notify_codex|get_notification|get_status)",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh ./scripts/auto-allow-hook.sh",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

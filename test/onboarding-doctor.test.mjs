@@ -1,0 +1,913 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync
+} from 'node:fs';
+import { createServer } from 'node:http';
+import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { formatDoctorReportText, parseCodexMcpSectionDetails, runBridgeDoctor } from '../lib/doctor.mjs';
+import { installBridgePlugin, refreshAntigravityMcpServer, uninstallBridgePlugin } from '../lib/installer.mjs';
+import {
+  clearWindowsAntigravityDiscoveryCache,
+  discoverWindowsAntigravityPaths,
+  hasNonAscii,
+  parseWindowsProcessPathsOutput,
+  parseWindowsUninstallRegistryOutput,
+  resolveExternalNodeRuntime
+} from '../lib/paths.mjs';
+import {
+  bindConversationDirect,
+  claimNextQueuedTask,
+  finalizeTaskDelivery,
+  getStatus,
+  recordSidecarHeartbeat,
+  sendTask
+} from '../lib/store.mjs';
+import {
+  collectReleaseBundle,
+  encodeReleaseBundle,
+  encodeReleaseZip,
+  sha256Hex,
+  unpackBundleToDirectory
+} from '../lib/updater.mjs';
+import { resolveAgentApiCommand } from '../lib/worker.mjs';
+
+const SOURCE_DIR = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const SAMPLE_CONV = '1b9d6bcd-bbfd-4b2d-9b5d-ab8dfbbd4bed';
+const { DatabaseSync } = process.getBuiltinModule?.('node:sqlite')
+  || createRequire(import.meta.url)('node:sqlite');
+
+function withTempDir(fn) {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-bridge-onboard-test-'));
+  return Promise.resolve()
+    .then(() => fn(dir))
+    .finally(() => {
+      clearWindowsAntigravityDiscoveryCache();
+      try {
+        rmSync(dir, { recursive: true, force: true, maxRetries: 6, retryDelay: 50 });
+      } catch {}
+    });
+}
+
+test('Windows custom drive discovery: parses NSIS/InnoSetup Registry Uninstall + running process paths in paths.mjs, worker.mjs, and install.ps1', () => withTempDir(async dir => {
+  // 1. Parse NSIS Electron-Builder Registry output (empty InstallLocation, DisplayIcon with ,0, UninstallString with args)
+  const nsisRegSample = [
+    'HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\121a0be4-63bd-531e-acf8-fc3924c7e984',
+    '    DisplayName    REG_SZ    Antigravity 2.38.0',
+    '    UninstallString    REG_SZ    "D:\\CustomApps\\Antigravity\\Uninstall Antigravity.exe" /currentuser',
+    '    DisplayIcon    REG_SZ    D:\\CustomApps\\Antigravity\\Antigravity.exe,0',
+    '',
+    'HKEY_LOCAL_MACHINE\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Git_is1',
+    '    DisplayName    REG_SZ    Git',
+    '    InstallLocation    REG_SZ    C:\\Program Files\\Git\\',
+    '',
+    'HKEY_LOCAL_MACHINE\\Software\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\AgyCustom',
+    '    DisplayName    REG_SZ    Antigravity IDE',
+    '    InstallLocation    REG_SZ    "E:\\Program Files\\Antigravity IDE\\"',
+    ''
+  ].join('\r\n');
+
+  const parsedReg = parseWindowsUninstallRegistryOutput(nsisRegSample);
+  assert.deepEqual(parsedReg.installDirs, [
+    'D:\\CustomApps\\Antigravity',
+    'E:\\Program Files\\Antigravity IDE'
+  ]);
+  assert.deepEqual(parsedReg.antigravityExes, [
+    'D:\\CustomApps\\Antigravity\\Antigravity.exe',
+    'E:\\Program Files\\Antigravity IDE\\Antigravity.exe'
+  ]);
+
+  // 2. Parse running Antigravity.exe and language_server_windows_x64.exe process paths
+  const procSample = [
+    'D:\\Portable\\Antigravity\\Antigravity.exe',
+    'F:\\CustomIDE\\antigravity\\resources\\bin\\language_server_windows_x64.exe'
+  ].join('\r\n');
+  const parsedProc = parseWindowsProcessPathsOutput(procSample);
+  assert.deepEqual(parsedProc.installDirs, [
+    'D:\\Portable\\Antigravity',
+    'F:\\CustomIDE\\antigravity'
+  ]);
+  assert.deepEqual(parsedProc.languageServerExes, [
+    'F:\\CustomIDE\\antigravity\\resources\\bin\\language_server_windows_x64.exe'
+  ]);
+
+  // 3. Verify resolveExternalNodeRuntime & resolveAgentApiCommand fall back to Registry / process when default %LOCALAPPDATA% is empty
+  const fakeHome = join(dir, 'user-home');
+  const emptyLocalAppData = join(fakeHome, 'AppData', 'Local');
+  const emptyAppData = join(fakeHome, 'AppData', 'Roaming');
+  const customRoot = join(dir, 'CustomDDrive', 'Antigravity');
+  const customAgyExe = join(customRoot, 'Antigravity.exe');
+  const customLsExe = join(customRoot, 'resources', 'bin', 'language_server_windows_x64.exe');
+  mkdirSync(dirname(customLsExe), { recursive: true });
+  writeFileSync(customAgyExe, 'mock-electron-bin', 'utf8');
+  writeFileSync(customLsExe, 'mock-ls-bin', 'utf8');
+
+  const mockSpawnSync = (cmd, args) => {
+    if (cmd === 'where.exe') {
+      return { status: 1, stdout: '', stderr: '' };
+    }
+    if (cmd === 'powershell.exe') {
+      return { status: 0, stdout: `${customLsExe}\r\n`, stderr: '' };
+    }
+    if (cmd === 'reg.exe' && args?.[1]?.startsWith('HKCU\\')) {
+      return {
+        status: 0,
+        stdout: [
+          'HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\AgyTest',
+          '    DisplayName    REG_SZ    Antigravity 2.38.0',
+          `    DisplayIcon    REG_SZ    ${customAgyExe},0`
+        ].join('\r\n'),
+        stderr: ''
+      };
+    }
+    return { status: 0, stdout: '', stderr: '' };
+  };
+
+  const discovered = discoverWindowsAntigravityPaths({
+    home: fakeHome,
+    env: { LOCALAPPDATA: emptyLocalAppData, APPDATA: emptyAppData },
+    execPath: '/usr/bin/python3',
+    spawnSyncFn: mockSpawnSync,
+    includeSlowProbes: true
+  });
+  assert.ok(discovered.antigravityExes.includes(customAgyExe));
+  assert.ok(discovered.languageServerExes.includes(customLsExe));
+
+  const extRuntime = resolveExternalNodeRuntime({
+    platform: 'win32',
+    home: fakeHome,
+    env: { LOCALAPPDATA: emptyLocalAppData, APPDATA: emptyAppData },
+    execPath: '',
+    versions: {},
+    spawnSyncFn: mockSpawnSync,
+    probeFn: (cand, extraEnv) => {
+      if (cand === customAgyExe && extraEnv?.ELECTRON_RUN_AS_NODE === '1') {
+        return { version: '24.22.0', isElectron: true, execPath: customAgyExe };
+      }
+      return null;
+    }
+  });
+  assert.equal(extRuntime.command, customAgyExe);
+  assert.equal(extRuntime.isElectron, true);
+  assert.equal(extRuntime.env.ELECTRON_RUN_AS_NODE, '1');
+
+  const resolvedApi = resolveAgentApiCommand({
+    platform: 'win32',
+    home: fakeHome,
+    env: { LOCALAPPDATA: emptyLocalAppData, APPDATA: emptyAppData },
+    execPath: '',
+    spawnSyncFn: mockSpawnSync
+  });
+  assert.equal(resolvedApi.file, customLsExe);
+  assert.deepEqual(resolvedApi.prefixArgs, ['agentapi']);
+
+  // 4. On Windows: run real install.ps1 with empty LOCALAPPDATA, empty APPDATA, and NO node on PATH!
+  if (process.platform === 'win32') {
+    const winHome = join(dir, 'ps1-custom-home');
+    const winCodexHome = join(winHome, '.codex');
+    mkdirSync(winCodexHome, { recursive: true });
+    const sysRoot = process.env.SystemRoot || 'C:\\Windows';
+    const strippedEnv = {
+      ...process.env,
+      ANTIGRAVITY_APP_DATA_DIR: '',
+      ANTIGRAVITY_SIDECAR_APP_DATA_DIR: '',
+      ANTIGRAVITY_EXECUTABLE_DATA_DIR: '',
+      LOCALAPPDATA: join(dir, 'empty-localappdata'),
+      APPDATA: join(dir, 'empty-appdata'),
+      PATH: `${sysRoot}\\System32;${sysRoot};${sysRoot}\\System32\\Wbem;${sysRoot}\\System32\\WindowsPowerShell\\v1.0`
+    };
+    const psRes = spawnSync(
+      'powershell.exe',
+      [
+        '-NoProfile',
+        '-ExecutionPolicy',
+        'Bypass',
+        '-File',
+        join(SOURCE_DIR, 'install.ps1'),
+        '--home',
+        winHome,
+        '--codex-home',
+        winCodexHome
+      ],
+      { encoding: 'utf8', windowsHide: true, timeout: 25000, env: strippedEnv }
+    );
+    assert.equal(psRes.status, 0, `install.ps1 fallback discovery failed: ${psRes.stderr || psRes.stdout}`);
+    assert.match(psRes.stdout, /快速上手（3 步一对一连通）/);
+    assert.match(psRes.stdout, /首次安装插件后，请在 Codex 中新建一条对话（或重开 Codex）以加载刚写入 config\.toml 的 codex_bridge 工具/);
+  }
+}));
+
+test('installer live RefreshMcpServers: sends CSRF header & serverName on loopback, ignores offline/timeout errors, and blocks SSRF', () => withTempDir(async dir => {
+  const requests = [];
+  const server = createServer((req, res) => {
+    let body = '';
+    req.setEncoding('utf8');
+    req.on('data', chunk => { body += chunk; });
+    req.on('end', () => {
+      requests.push({
+        method: req.method,
+        url: req.url,
+        csrf: req.headers['x-codeium-csrf-token'],
+        body: body ? JSON.parse(body) : null
+      });
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end('{}');
+    });
+  });
+
+  await new Promise(resolvePromise => server.listen(0, '127.0.0.1', resolvePromise));
+  const port = server.address().port;
+
+  try {
+    const home = join(dir, 'home');
+    const codexHome = join(home, '.codex');
+    mkdirSync(codexHome, { recursive: true });
+
+    const installRes = await installBridgePlugin({
+      sourceDir: SOURCE_DIR,
+      home,
+      codexHome,
+      env: {
+        ...process.env,
+        ANTIGRAVITY_APP_DATA_DIR: '',
+        ANTIGRAVITY_SIDECAR_APP_DATA_DIR: '',
+        ANTIGRAVITY_EXECUTABLE_DATA_DIR: '',
+        ANTIGRAVITY_LS_ADDRESS: `localhost:${port}`,
+        ANTIGRAVITY_CSRF_TOKEN: 'unit-test-csrf-token-42'
+      }
+    });
+
+    assert.equal(installRes.mcpRefresh.attempted, true);
+    assert.equal(installRes.mcpRefresh.ok, true);
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0].method, 'POST');
+    assert.equal(requests[0].url, '/exa.language_server_pb.LanguageServerService/RefreshMcpServers');
+    assert.equal(requests[0].csrf, 'unit-test-csrf-token-42');
+    assert.deepEqual(requests[0].body, { serverName: 'agy-codex-bridge_bridge' });
+
+    // Non-loopback host MUST be rejected without sending token over network
+    const ssrfBlocked = await refreshAntigravityMcpServer({
+      env: {
+        ANTIGRAVITY_LS_ADDRESS: 'evil.example.com:8080',
+        ANTIGRAVITY_CSRF_TOKEN: 'secret-token'
+      },
+      timeoutMs: 200
+    });
+    assert.deepEqual(ssrfBlocked, { attempted: false, ok: false, status: null });
+
+    // Unreachable loopback port MUST silently resolve ok: false without throwing
+    const offlineRes = await refreshAntigravityMcpServer({
+      env: {
+        ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:9',
+        ANTIGRAVITY_CSRF_TOKEN: 'secret-token'
+      },
+      timeoutMs: 300
+    });
+    assert.equal(offlineRes.attempted, true);
+    assert.equal(offlineRes.ok, false);
+  } finally {
+    await new Promise(resolvePromise => server.close(resolvePromise));
+  }
+}));
+
+test('doctor CLI & runBridgeDoctor: reports pass/warn/fail accurately without mutating SQLite data', () => withTempDir(async dir => {
+  const home = join(dir, 'home');
+  const codexHome = join(home, '.codex');
+  mkdirSync(codexHome, { recursive: true });
+
+  const installRes = await installBridgePlugin({
+    sourceDir: SOURCE_DIR,
+    home,
+    codexHome
+  });
+
+  // Seed mock agentapi & codex binaries + Sidecar heartbeat + 1 bound session & 1 queued task
+  const mockAgentApi = join(dir, process.platform === 'win32' ? 'mock-agentapi.exe' : 'mock-agentapi');
+  const mockCodex = join(dir, process.platform === 'win32' ? 'mock-codex.exe' : 'mock-codex');
+  writeFileSync(mockAgentApi, '#!/bin/sh\nexit 0\n', 'utf8');
+  writeFileSync(mockCodex, '#!/bin/sh\nexit 0\n', 'utf8');
+  if (process.platform !== 'win32') {
+    chmodSync(mockAgentApi, 0o755);
+    chmodSync(mockCodex, 0o755);
+  }
+
+  recordSidecarHeartbeat(installRes.dbPath);
+  bindConversationDirect(installRes.dbPath, SAMPLE_CONV);
+  await sendTask(installRes.dbPath, { prompt: 'Verify doctor non-destructive check', title: 'DOC-1' });
+
+  // 1. All 6 checks PASS
+  const passReport = runBridgeDoctor({
+    home,
+    codexHome,
+    dbPath: installRes.dbPath,
+    agentapi: mockAgentApi,
+    codexCli: mockCodex,
+    version: '0.4.0'
+  });
+  assert.equal(passReport.ok, true);
+  assert.equal(passReport.overall, 'pass');
+  assert.deepEqual(passReport.summary, { pass: 6, warn: 0, fail: 0, total: 6 });
+  assert.match(formatDoctorReportText(passReport), /全部检查项正常/);
+
+  // Verify DB state was NOT mutated by doctor's write-lock test
+  const afterStatus = getStatus(installRes.dbPath);
+  assert.equal(afterStatus.conversation_id, SAMPLE_CONV);
+  assert.equal(afterStatus.queue_counts.queued, 1);
+
+  // 2. CLI `bridge.mjs doctor --json` and human output exit 0 when healthy
+  const cliEnv = {
+    ...process.env,
+    ANTIGRAVITY_APP_DATA_DIR: '',
+    ANTIGRAVITY_SIDECAR_APP_DATA_DIR: '',
+    ANTIGRAVITY_EXECUTABLE_DATA_DIR: '',
+    ...(process.versions.electron ? { ELECTRON_RUN_AS_NODE: '1' } : {}),
+    NODE_NO_WARNINGS: '1'
+  };
+  const bridgeMjs = join(installRes.installDir, 'scripts', 'bridge.mjs');
+  const cliPass = spawnSync(
+    process.execPath,
+    [
+      bridgeMjs,
+      'doctor',
+      '--home',
+      home,
+      '--codex-home',
+      codexHome,
+      '--agentapi',
+      mockAgentApi,
+      '--codex-cli',
+      mockCodex,
+      '--json'
+    ],
+    { encoding: 'utf8', windowsHide: true, timeout: 15000, env: cliEnv }
+  );
+  assert.equal(cliPass.status, 0, cliPass.stderr);
+  const cliPassJson = JSON.parse(cliPass.stdout.trim());
+  assert.equal(cliPassJson.overall, 'pass');
+
+  // 3. Warn state when codex CLI is disabled/absent and no heartbeat exists on fresh DB
+  const freshDb = join(dir, 'fresh.sqlite3');
+  const warnReport = runBridgeDoctor({
+    home,
+    codexHome,
+    dbPath: freshDb,
+    agentapi: mockAgentApi,
+    codexCli: 'none',
+    version: '0.4.0'
+  });
+  assert.equal(warnReport.ok, true);
+  assert.equal(warnReport.overall, 'warn');
+  assert.equal(warnReport.checks.find(c => c.id === 'sidecar_heartbeat')?.status, 'warn');
+  assert.equal(warnReport.checks.find(c => c.id === 'codex_cli')?.status, 'warn');
+
+  // 4. Fail state (exit code 1) when [mcp_servers.codex_bridge] is removed from config.toml
+  writeFileSync(join(codexHome, 'config.toml'), '# stripped mcp_servers\nmodel = "gpt-5.4"\n', 'utf8');
+  const cliFail = spawnSync(
+    process.execPath,
+    [
+      bridgeMjs,
+      'doctor',
+      '--home',
+      home,
+      '--codex-home',
+      codexHome,
+      '--agentapi',
+      mockAgentApi,
+      '--codex-cli',
+      mockCodex,
+      '--json'
+    ],
+    { encoding: 'utf8', windowsHide: true, timeout: 15000, env: cliEnv }
+  );
+  assert.equal(cliFail.status, 1);
+  const cliFailJson = JSON.parse(cliFail.stdout.trim());
+  assert.equal(cliFailJson.ok, false);
+  assert.equal(cliFailJson.overall, 'fail');
+  assert.equal(cliFailJson.checks.find(c => c.id === 'codex_config')?.status, 'fail');
+}));
+
+test('release pipeline: deterministic .bundle.gz + .zip + SHA256SUMS.txt, real OS unzip, tag gate, and release.yml invariants', () => withTempDir(async dir => {
+  const cliEnv = {
+    ...process.env,
+    ANTIGRAVITY_APP_DATA_DIR: '',
+    ANTIGRAVITY_SIDECAR_APP_DATA_DIR: '',
+    ANTIGRAVITY_EXECUTABLE_DATA_DIR: '',
+    ...(process.versions.electron ? { ELECTRON_RUN_AS_NODE: '1' } : {}),
+    NODE_NO_WARNINGS: '1'
+  };
+  const buildScript = join(SOURCE_DIR, 'scripts', 'build-release.mjs');
+  const pkgVer = JSON.parse(readFileSync(join(SOURCE_DIR, 'package.json'), 'utf8')).version;
+
+  const dist1 = join(dir, 'dist-1');
+  const dist2 = join(dir, 'dist-2');
+
+  const r1 = spawnSync(
+    process.execPath,
+    [buildScript, '--out-dir', dist1, '--expect-tag', `v${pkgVer}`],
+    { encoding: 'utf8', windowsHide: true, env: cliEnv }
+  );
+  assert.equal(r1.status, 0, r1.stderr);
+  const m1 = JSON.parse(r1.stdout.trim());
+
+  const r2 = spawnSync(
+    process.execPath,
+    [buildScript, '--out-dir', dist2, '--expect-tag', `v${pkgVer}`],
+    { encoding: 'utf8', windowsHide: true, env: cliEnv }
+  );
+  assert.equal(r2.status, 0, r2.stderr);
+  const m2 = JSON.parse(r2.stdout.trim());
+
+  // 1. Byte-for-byte deterministic SHA-256 across separate builds
+  assert.equal(m1.sha256, m2.sha256);
+  assert.equal(m1.zipSha256, m2.zipSha256);
+  assert.equal(existsSync(m1.bundlePath), true);
+  assert.equal(existsSync(m1.checksumPath), true);
+  assert.equal(existsSync(m1.zipPath), true);
+  assert.equal(existsSync(m1.sha256SumsPath), true);
+  assert.equal(sha256Hex(readFileSync(m1.zipPath)), m1.zipSha256);
+
+  const sumsLines = readFileSync(m1.sha256SumsPath, 'utf8').trim().split('\n');
+  assert.deepEqual(sumsLines, [
+    `${m1.sha256}  ${m1.bundleName}`,
+    `${m1.zipSha256}  ${m1.zipName}`
+  ]);
+
+  // 2. Real OS extraction test on generated .zip archive
+  const unzipDest = join(dir, 'unzipped');
+  mkdirSync(unzipDest, { recursive: true });
+  if (process.platform === 'win32') {
+    const ex = spawnSync(
+      'powershell.exe',
+      [
+        '-NoProfile',
+        '-NonInteractive',
+        '-Command',
+        `Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::ExtractToDirectory('${m1.zipPath.replaceAll("'", "''")}', '${unzipDest.replaceAll("'", "''")}')`
+      ],
+      { encoding: 'utf8', windowsHide: true, timeout: 15000 }
+    );
+    assert.equal(ex.status, 0, `ZipFile ExtractToDirectory failed: ${ex.stderr || ex.stdout}`);
+  } else {
+    const py = spawnSync('python3', ['-m', 'zipfile', '-e', m1.zipPath, unzipDest], { encoding: 'utf8', timeout: 15000 });
+    assert.equal(py.status, 0, `python3 zipfile extract failed: ${py.stderr}`);
+  }
+  const extractedPkg = JSON.parse(readFileSync(join(unzipDest, 'agy-codex-bridge', 'package.json'), 'utf8'));
+  assert.equal(extractedPkg.name, 'agy-codex-bridge');
+  assert.equal(extractedPkg.version, pkgVer);
+  assert.equal(existsSync(join(unzipDest, 'agy-codex-bridge', 'scripts', 'bridge.mjs')), true);
+  assert.equal(existsSync(join(unzipDest, 'agy-codex-bridge', 'install.ps1')), true);
+  assert.equal(existsSync(join(unzipDest, 'agy-codex-bridge', 'install.sh')), true);
+
+  // 3. Tag mismatch gate fails immediately
+  const badTag = spawnSync(
+    process.execPath,
+    [buildScript, '--out-dir', join(dir, 'dist-bad'), '--expect-tag', 'v9.9.9'],
+    { encoding: 'utf8', windowsHide: true, env: cliEnv }
+  );
+  assert.notEqual(badTag.status, 0);
+  assert.match(badTag.stderr, /does not match package\.json/);
+
+  const missingPrefix = spawnSync(
+    process.execPath,
+    [buildScript, '--out-dir', join(dir, 'dist-bad2'), '--expect-tag', pkgVer],
+    { encoding: 'utf8', windowsHide: true, env: cliEnv }
+  );
+  assert.notEqual(missingPrefix.status, 0);
+  assert.match(missingPrefix.stderr, /Invalid release tag/);
+
+  const buildMetadataTag = spawnSync(
+    process.execPath,
+    [buildScript, '--out-dir', join(dir, 'dist-bad3'), '--expect-tag', `v${pkgVer}+build1`],
+    { encoding: 'utf8', windowsHide: true, env: cliEnv }
+  );
+  assert.notEqual(buildMetadataTag.status, 0);
+  assert.match(buildMetadataTag.stderr, /Invalid release tag/);
+
+  // 4. Cross-platform CRLF vs LF source canonicalization produces byte-for-byte identical .bundle.gz and .zip
+  const srcLf = join(dir, 'src-all-lf');
+  const srcCrlf = join(dir, 'src-all-crlf');
+  unpackBundleToDirectory(collectReleaseBundle(SOURCE_DIR), srcLf);
+  unpackBundleToDirectory(collectReleaseBundle(SOURCE_DIR), srcCrlf);
+  for (const rel of ['install.ps1', 'uninstall.ps1', 'scripts/bind-hook.cmd', 'install.sh', 'LICENSE', 'package.json', 'lib/paths.mjs']) {
+    const lfText = readFileSync(join(srcLf, rel), 'utf8').replace(/\r\n/g, '\n');
+    writeFileSync(join(srcLf, rel), lfText, 'utf8');
+    writeFileSync(join(srcCrlf, rel), lfText.replace(/\n/g, '\r\n'), 'utf8');
+  }
+  const encLf = encodeReleaseBundle(srcLf);
+  const encCrlf = encodeReleaseBundle(srcCrlf);
+  assert.equal(encLf.sha256, encCrlf.sha256);
+  assert.equal(encodeReleaseZip(srcLf).sha256, encodeReleaseZip(srcCrlf).sha256);
+  const ps1InBundle = Buffer.from(encLf.bundle.files.find(f => f.path === 'install.ps1').data, 'base64').toString('utf8');
+  const shInBundle = Buffer.from(encCrlf.bundle.files.find(f => f.path === 'install.sh').data, 'base64').toString('utf8');
+  const licenseInBundle = Buffer.from(encCrlf.bundle.files.find(f => f.path === 'LICENSE').data, 'base64').toString('utf8');
+  assert.equal(ps1InBundle.includes('\r\n'), true);
+  assert.equal(shInBundle.includes('\r\n'), false);
+  assert.equal(licenseInBundle.includes('\r\n'), false);
+  // Pure-ASCII .ps1 guarantee prevents Windows PowerShell 5.1 CP936/CP932 quote-swallowing crashes without BOM
+  assert.equal(hasNonAscii(ps1InBundle), false);
+  assert.equal(hasNonAscii(readFileSync(join(SOURCE_DIR, 'install.ps1'), 'utf8')), false);
+  assert.equal(hasNonAscii(readFileSync(join(SOURCE_DIR, 'uninstall.ps1'), 'utf8')), false);
+
+  // 5. Verify .github/workflows/release.yml structure & anti-tamper invariants (including H5 + L3)
+  const workflowYml = readFileSync(join(SOURCE_DIR, '.github', 'workflows', 'release.yml'), 'utf8');
+  assert.match(workflowYml, /tags:\s*\n\s*-\s*'v\*'/);
+  assert.match(workflowYml, /workflow_dispatch:/);
+  assert.match(workflowYml, /os:\s*\[ubuntu-latest,\s*macos-latest,\s*windows-latest\]/);
+  assert.match(workflowYml, /needs:\s*test/);
+  assert.match(workflowYml, /ref:\s*\$\{\{\s*needs\.test\.outputs\.target_sha\s*\}\}/);
+  assert.match(workflowYml, /contents:\s*write/);
+  assert.match(workflowYml, /id-token:\s*write/);
+  assert.match(workflowYml, /attestations:\s*write/);
+  assert.match(workflowYml, /actions\/attest-build-provenance@v2/);
+  assert.match(workflowYml, /gh api --paginate --slurp "repos\/\$\{GITHUB_REPOSITORY\}\/releases\?per_page=100"/);
+  assert.match(workflowYml, /fs\.readFileSync\(0,\s*"utf8"\)/);
+  assert.equal(workflowYml.includes('EXISTING_RELEASES_JSON='), false, 'Must pipe releases JSON via stdin, not env var');
+  const idxSemverCheck = workflowYml.indexOf('if [[ ! "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)');
+  const idxLsRemote = workflowYml.indexOf('git ls-remote --exit-code --tags origin');
+  assert.ok(idxSemverCheck > 0 && idxSemverCheck < idxLsRemote, 'Semver validation must precede git ls-remote');
+  const idxCheckExisting = workflowYml.indexOf('id: check_existing');
+  const idxAttest = workflowYml.indexOf('uses: actions/attest-build-provenance@v2');
+  assert.ok(idxCheckExisting > 0 && idxCheckExisting < idxAttest, 'Existing release check must precede attestation');
+  assert.match(workflowYml, /if \[\[ "\$RELEASE_TAG" == \*-\* \]\]; then/);
+  assert.match(workflowYml, /CREATE_FLAGS\+=\(--prerelease\)/);
+  assert.match(workflowYml, /CREATE_FLAGS\+=\(--draft\)/);
+  assert.match(workflowYml, /refusing to overwrite published release assets or revert to draft/);
+  assert.equal(workflowYml.includes('--draft="$IS_DRAFT"'), false);
+
+  // 6. L3: build-release.mjs fails when sidecars/bridge/sidecar.json AGY_CODEX_BRIDGE_VERSION mismatches package.json
+  const mismatchedSrc = join(dir, 'src-sidecar-ver-mismatch');
+  unpackBundleToDirectory(collectReleaseBundle(SOURCE_DIR), mismatchedSrc);
+  const badSidecarPath = join(mismatchedSrc, 'sidecars', 'bridge', 'sidecar.json');
+  const badSidecarObj = JSON.parse(readFileSync(badSidecarPath, 'utf8'));
+  badSidecarObj.env.AGY_CODEX_BRIDGE_VERSION = '9.9.9';
+  writeFileSync(badSidecarPath, JSON.stringify(badSidecarObj, null, 2), 'utf8');
+  const badSidecarBuild = spawnSync(
+    process.execPath,
+    [buildScript, '--source-dir', mismatchedSrc, '--out-dir', join(dir, 'dist-bad-sidecar')],
+    { encoding: 'utf8', windowsHide: true, env: cliEnv }
+  );
+  assert.notEqual(badSidecarBuild.status, 0);
+  assert.match(badSidecarBuild.stderr, /AGY_CODEX_BRIDGE_VERSION/);
+
+  // 7. H5: Execute the exact inline Node release-check script from release.yml against real built dist/ artifacts
+  const inlineScriptMatch = /gh api --paginate --slurp[^\n]*\n\s*\|[^\n]*node --input-type=module -e '([\s\S]*?)'\n/.exec(workflowYml);
+  assert.ok(inlineScriptMatch, 'Expected stdin-piped Node check_existing script in release.yml');
+  const inlineCheckScript = inlineScriptMatch[1];
+  const workCwd = join(dir, 'workflow-sim');
+  mkdirSync(join(workCwd, 'dist'), { recursive: true });
+  for (const f of [m1.bundlePath, m1.checksumPath, m1.zipPath, m1.sha256SumsPath]) {
+    writeFileSync(join(workCwd, 'dist', f.split(/[\\/]/).pop()), readFileSync(f));
+  }
+  const ghOutPush = join(workCwd, 'gh-out-push.txt');
+  writeFileSync(ghOutPush, '', 'utf8');
+  const matchingPublishedPages = [[
+    {
+      id: 101,
+      tag_name: `v${pkgVer}`,
+      draft: false,
+      html_url: `https://github.com/example/repo/releases/tag/v${pkgVer}`,
+      assets: [
+        { name: m1.bundleName, state: 'uploaded', digest: `sha256:${m1.sha256}` },
+        { name: `${m1.bundleName}.sha256`, state: 'uploaded' },
+        { name: m1.zipName, state: 'uploaded', digest: `sha256:${m1.zipSha256}` },
+        { name: 'SHA256SUMS.txt', state: 'uploaded' }
+      ]
+    }
+  ]];
+
+  // Tag push after publishing a Draft release -> exits 0 cleanly and sets skip_existing_published=true!
+  const pushAfterDraft = spawnSync(
+    process.execPath,
+    ['--input-type=module', '-e', inlineCheckScript],
+    {
+      cwd: workCwd,
+      input: JSON.stringify(matchingPublishedPages),
+      encoding: 'utf8',
+      windowsHide: true,
+      env: {
+        ...cliEnv,
+        RELEASE_TAG: `v${pkgVer}`,
+        EVENT_NAME: 'push',
+        FULL_REF: `refs/tags/v${pkgVer}`,
+        GITHUB_OUTPUT: ghOutPush
+      }
+    }
+  );
+  assert.equal(pushAfterDraft.status, 0, pushAfterDraft.stderr);
+  assert.match(readFileSync(ghOutPush, 'utf8'), /skip_existing_published=true/);
+
+  // Manual workflow_dispatch against an already-published release -> still exits 1!
+  const manualOverwrite = spawnSync(
+    process.execPath,
+    ['--input-type=module', '-e', inlineCheckScript],
+    {
+      cwd: workCwd,
+      input: JSON.stringify(matchingPublishedPages),
+      encoding: 'utf8',
+      windowsHide: true,
+      env: {
+        ...cliEnv,
+        RELEASE_TAG: `v${pkgVer}`,
+        EVENT_NAME: 'workflow_dispatch',
+        FULL_REF: 'refs/heads/main',
+        GITHUB_OUTPUT: join(workCwd, 'gh-out-manual.txt')
+      }
+    }
+  );
+  assert.equal(manualOverwrite.status, 1);
+  assert.match(manualOverwrite.stderr, /refusing to overwrite published release assets/);
+}));
+
+test('doctor TOML edge cases & Windows non-ASCII custom-drive discovery + hook wrapper + --doctor launcher', () => withTempDir(async dir => {
+  // 1. parseCodexMcpSectionDetails handles brackets in paths, # comments inside args, subtables before main table, dotted keys, and inline tables
+  const trickySection = [
+    '# old config, command = "C:/bad/node.exe"',
+    '[mcp_servers.codex_bridge.env]',
+    'command = "wrong-env-var"',
+    'args = ["wrong"]',
+    '',
+    '[mcp_servers.codex_bridge]',
+    'command =',
+    "  'D:\\Custom[1]\\Antigravity\\Antigravity.exe' # inline comment",
+    'args = [',
+    '  # "C:/commented/out/bridge.py",',
+    '  "D:/Users/[Dev]/plugins/agy-codex-bridge/scripts/bridge.mjs", # path with ] inside!',
+    '  "mcp",',
+    '  "codex",',
+    ']'
+  ].join('\r\n');
+  const parsedTricky = parseCodexMcpSectionDetails(trickySection);
+  assert.equal(parsedTricky.command, 'D:\\Custom[1]\\Antigravity\\Antigravity.exe');
+  assert.deepEqual(parsedTricky.args, [
+    'D:/Users/[Dev]/plugins/agy-codex-bridge/scripts/bridge.mjs',
+    'mcp',
+    'codex'
+  ]);
+
+  const inlineDotted = [
+    'mcp_servers.codex_bridge = {',
+    '  command = "/usr/local/bin/node",',
+    '  args = ["/opt/[agy]/bridge.mjs", "mcp", "codex"]',
+    '}'
+  ].join('\n');
+  const parsedInline = parseCodexMcpSectionDetails(inlineDotted);
+  assert.equal(parsedInline.command, '/usr/local/bin/node');
+  assert.deepEqual(parsedInline.args, ['/opt/[agy]/bridge.mjs', 'mcp', 'codex']);
+
+  // End-to-end runBridgeDoctor with bracketed path + inline comments in ~/.codex/config.toml
+  const bracketHome = join(dir, 'home-[dev]');
+  const bracketCodexHome = join(bracketHome, '.codex');
+  mkdirSync(bracketCodexHome, { recursive: true });
+  const inst = await installBridgePlugin({
+    sourceDir: SOURCE_DIR,
+    home: bracketHome,
+    codexHome: bracketCodexHome
+  });
+  const escapedExec = JSON.stringify(inst.runtime.command);
+  const escapedScript = JSON.stringify(join(inst.installDir, 'scripts', 'bridge.mjs'));
+  writeFileSync(
+    join(bracketCodexHome, 'config.toml'),
+    [
+      '[mcp_servers.codex_bridge.env]',
+      'command = "decoy"',
+      'ELECTRON_RUN_AS_NODE = "1"',
+      '',
+      '[mcp_servers.codex_bridge]',
+      '# previous, command = "/nonexistent/node"',
+      `command = ${escapedExec}`,
+      'args = [',
+      '  # "/nonexistent/old_bridge.py",',
+      `  ${escapedScript}, # bracketed home path`,
+      '  "mcp",',
+      '  "codex",',
+      ']'
+    ].join('\n'),
+    'utf8'
+  );
+  const docBracket = runBridgeDoctor({
+    home: bracketHome,
+    codexHome: bracketCodexHome,
+    dbPath: inst.dbPath
+  });
+  assert.equal(docBracket.checks.find(c => c.id === 'codex_config')?.status, 'pass');
+
+  // 2. REG_EXPAND_SZ %VAR% expansion in parseWindowsUninstallRegistryOutput
+  const expandReg = [
+    'HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\AgyExpand',
+    '    DisplayName    REG_SZ    Antigravity',
+    '    InstallLocation    REG_EXPAND_SZ    %CUSTOM_AGY_DRIVE%\\软件测试\\Antigravity'
+  ].join('\r\n');
+  const parsedExpand = parseWindowsUninstallRegistryOutput(expandReg, { CUSTOM_AGY_DRIVE: 'D:' });
+  assert.deepEqual(parsedExpand.installDirs, ['D:\\软件测试\\Antigravity']);
+  assert.deepEqual(parsedExpand.antigravityExes, ['D:\\软件测试\\Antigravity\\Antigravity.exe']);
+
+  // 3. Real Windows UTF-8 Registry Chinese path discovery + pure-ASCII %ANTIGRAVITY_AGENTAPI_EXE% hook fallback + install.ps1 --doctor
+  if (process.platform === 'win32') {
+    const cjkCustomDir = join(dir, '软件测试盘', 'Antigravity');
+    const cjkLsBin = join(cjkCustomDir, 'resources', 'bin', 'language_server.exe');
+    mkdirSync(dirname(cjkLsBin), { recursive: true });
+    writeFileSync(cjkLsBin, 'stub', 'utf8');
+
+    const tempUninstallKey = `HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\AgyBridgeTest_${ process.pid }_${ Date.now() }`;
+    try {
+      spawnSync(
+        'powershell.exe',
+        [
+          '-NoProfile',
+          '-NonInteractive',
+          '-Command',
+          `New-Item -Path 'Registry::${tempUninstallKey}' -Force | Out-Null; Set-ItemProperty -LiteralPath 'Registry::${tempUninstallKey}' -Name 'DisplayName' -Value 'Antigravity Test CJK'; Set-ItemProperty -LiteralPath 'Registry::${tempUninstallKey}' -Name 'DisplayIcon' -Value '${join(cjkCustomDir, 'Antigravity.exe').replaceAll("'", "''")},0'`
+        ],
+        { windowsHide: true, timeout: 6000 }
+      );
+      clearWindowsAntigravityDiscoveryCache();
+      const liveDiscovered = discoverWindowsAntigravityPaths({
+        home: join(dir, 'empty-home'),
+        env: {
+          LOCALAPPDATA: join(dir, 'empty-local'),
+          APPDATA: join(dir, 'empty-roaming')
+        },
+        execPath: '',
+        includeSlowProbes: true
+      });
+      assert.ok(
+        liveDiscovered.installDirs.some(d => d.toLowerCase() === cjkCustomDir.toLowerCase()),
+        `Expected UTF-8 CJK Registry path ${cjkCustomDir} in ${JSON.stringify(liveDiscovered.installDirs)}`
+      );
+    } finally {
+      spawnSync('reg.exe', ['delete', tempUninstallKey, '/f'], { windowsHide: true, timeout: 4000 });
+      clearWindowsAntigravityDiscoveryCache();
+    }
+
+    // Verify install.ps1 --doctor --json works with stripped PATH (no standalone node)
+    const sysRoot = process.env.SystemRoot || 'C:\\Windows';
+    const docPs = spawnSync(
+      'powershell.exe',
+      [
+        '-NoProfile',
+        '-ExecutionPolicy',
+        'Bypass',
+        '-File',
+        join(SOURCE_DIR, 'install.ps1'),
+        '--doctor',
+        '--home',
+        bracketHome,
+        '--codex-home',
+        bracketCodexHome,
+        '--json'
+      ],
+      {
+        encoding: 'utf8',
+        windowsHide: true,
+        timeout: 20000,
+        env: {
+          ...process.env,
+          ANTIGRAVITY_APP_DATA_DIR: '',
+          ANTIGRAVITY_SIDECAR_APP_DATA_DIR: '',
+          ANTIGRAVITY_EXECUTABLE_DATA_DIR: '',
+          PATH: `${sysRoot}\\System32;${sysRoot};${sysRoot}\\System32\\Wbem;${sysRoot}\\System32\\WindowsPowerShell\\v1.0`
+        }
+      }
+    );
+    assert.equal(docPs.status, 0, docPs.stderr || docPs.stdout);
+    const docPsJson = JSON.parse(docPs.stdout.trim());
+    assert.equal(docPsJson.checks.find(c => c.id === 'codex_config')?.status, 'pass');
+
+    // Single-argument `install.ps1 --doctor` (PowerShell 1-element array unrolling regression guard)
+    const cleanDocEnv = { ...process.env };
+    delete cleanDocEnv.ANTIGRAVITY_APP_DATA_DIR;
+    delete cleanDocEnv.ANTIGRAVITY_SIDECAR_APP_DATA_DIR;
+    delete cleanDocEnv.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+    const singleArgDocPs = spawnSync(
+      'powershell.exe',
+      [
+        '-NoProfile',
+        '-ExecutionPolicy',
+        'Bypass',
+        '-File',
+        join(SOURCE_DIR, 'install.ps1'),
+        '--doctor'
+      ],
+      {
+        encoding: 'utf8',
+        windowsHide: true,
+        timeout: 20000,
+        env: {
+          ...cleanDocEnv,
+          USERPROFILE: bracketHome,
+          HOME: bracketHome,
+          CODEX_HOME: bracketCodexHome,
+          AGY_CODEX_BRIDGE_DB: inst.dbPath,
+          PATH: `${sysRoot}\\System32;${sysRoot};${sysRoot}\\System32\\Wbem;${sysRoot}\\System32\\WindowsPowerShell\\v1.0`
+        }
+      }
+    );
+    assert.equal(singleArgDocPs.status, 0, singleArgDocPs.stderr || singleArgDocPs.stdout);
+    assert.match(singleArgDocPs.stdout, /环境自检 \(Doctor\)/);
+  } else {
+    const docSh = spawnSync(
+      'sh',
+      [
+        join(SOURCE_DIR, 'install.sh'),
+        '--doctor',
+        '--home',
+        bracketHome,
+        '--codex-home',
+        bracketCodexHome,
+        '--json'
+      ],
+      { encoding: 'utf8', timeout: 15000 }
+    );
+    assert.equal(docSh.status, 0, docSh.stderr || docSh.stdout);
+    const docShJson = JSON.parse(docSh.stdout.trim());
+    assert.equal(docShJson.checks.find(c => c.id === 'codex_config')?.status, 'pass');
+  }
+}));
+
+test('doctor hardening (M10, H1, L2): strictly read-only on disk/SQLite, win32 extensionless script rejection, and realpathSync junction normalization', () => withTempDir(async dir => {
+  const home = join(dir, 'ro-home');
+  const codexHome = join(home, '.codex');
+  mkdirSync(codexHome, { recursive: true });
+
+  const installed = await installBridgePlugin({
+    sourceDir: SOURCE_DIR,
+    home,
+    codexHome
+  });
+
+  // 1. M10a: Seed an overdue 'sent' job in SQLite and verify runBridgeDoctor does NOT mutate its status to 'result_timeout'
+  let clock = 1_700_000_000;
+  bindConversationDirect(installed.dbPath, SAMPLE_CONV, { now: () => clock });
+  const sentJob = await sendTask(installed.dbPath, { prompt: 'Overdue sent job', timeout_seconds: 30 }, { now: () => clock });
+  claimNextQueuedTask(installed.dbPath, { now: () => clock });
+  finalizeTaskDelivery(installed.dbPath, sentJob.task_id, { status: 'sent', error: null }, { now: () => clock });
+
+  runBridgeDoctor({
+    home,
+    codexHome,
+    dbPath: installed.dbPath
+  });
+
+  const rawDb = new DatabaseSync(installed.dbPath, { readOnly: true });
+  const jobRow = rawDb.prepare('SELECT status FROM jobs WHERE id = ?').get(sentJob.task_id);
+  rawDb.close();
+  assert.equal(jobRow?.status, 'sent', 'runBridgeDoctor must never mutate overdue sent jobs during a read-only check');
+
+  // 2. L2: Symlink / directory junction path in ~/.codex/config.toml normalizes via realpathSync to pass codex_config check
+  const linkParent = join(dir, 'linked-plugin-alias');
+  symlinkSync(installed.installDir, linkParent, process.platform === 'win32' ? 'junction' : 'dir');
+  const aliasedBridgeMjs = join(linkParent, 'scripts', 'bridge.mjs');
+  writeFileSync(
+    join(codexHome, 'config.toml'),
+    [
+      '[mcp_servers.codex_bridge]',
+      `command = ${JSON.stringify(installed.runtime.command)}`,
+      `args = [${JSON.stringify(aliasedBridgeMjs)}, "mcp", "codex"]`,
+      ''
+    ].join('\n'),
+    'utf8'
+  );
+  const junctionDoc = runBridgeDoctor({
+    home,
+    codexHome,
+    dbPath: installed.dbPath
+  });
+  assert.equal(junctionDoc.checks.find(c => c.id === 'codex_config')?.status, 'pass');
+
+  // 3. H1: On win32, extensionless #!/bin/sh scripts passed as --agentapi / --codex-cli are rejected (not falsely passed via existsSync)
+  const extlessSh = join(dir, 'extensionless-posix-tool');
+  writeFileSync(extlessSh, '#!/bin/sh\nexit 0\n', 'utf8');
+  const winExecDoc = runBridgeDoctor({
+    home,
+    codexHome,
+    dbPath: installed.dbPath,
+    platform: 'win32',
+    agentapi: extlessSh,
+    codexCli: extlessSh
+  });
+  assert.equal(winExecDoc.checks.find(c => c.id === 'agentapi')?.status, 'fail');
+  assert.equal(winExecDoc.checks.find(c => c.id === 'codex_cli')?.status, 'warn');
+
+  // 4. M10b: After uninstall --purge, running runBridgeDoctor MUST NOT recreate plugin_data/agy-codex-bridge or bridge.sqlite3!
+  await uninstallBridgePlugin({ home, codexHome, purge: true });
+  assert.equal(existsSync(installed.dbPath), false);
+  assert.equal(existsSync(dirname(installed.dbPath)), false);
+
+  runBridgeDoctor({
+    home,
+    codexHome
+  });
+  assert.equal(existsSync(installed.dbPath), false, 'runBridgeDoctor must not recreate bridge.sqlite3 after uninstall --purge');
+  assert.equal(existsSync(dirname(installed.dbPath)), false, 'runBridgeDoctor must not recreate plugin_data directory after uninstall --purge');
+}));

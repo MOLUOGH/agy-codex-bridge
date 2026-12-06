@@ -1,0 +1,292 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag matching package.json & plugin.json (e.g. v0.4.0 or v0.5.0-beta.1)'
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Gate & Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    outputs:
+      tag: ${{ steps.resolve_tag.outputs.tag }}
+      target_sha: ${{ steps.resolve_tag.outputs.target_sha }}
+      has_remote_tag: ${{ steps.resolve_tag.outputs.has_remote_tag }}
+    strategy:
+      fail-fast: true
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate canonical semver tag and checkout target commit
+        id: resolve_tag
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+          FULL_REF: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${INPUT_TAG:-}" ]]; then
+            RELEASE_TAG="${INPUT_TAG}"
+          elif [[ "${FULL_REF:-}" == refs/tags/v* ]]; then
+            RELEASE_TAG="${REF_NAME}"
+          else
+            echo "::error::workflow_dispatch on branch '${REF_NAME}' requires inputs.tag (e.g. v0.4.0 or v0.5.0-beta.1), or run the workflow from a 'v*' tag ref." >&2
+            exit 1
+          fi
+          # Validate strict canonical semver format BEFORE running git ls-remote (prevents git glob '*' expansion)
+          if [[ ! "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]; then
+            echo "::error::Invalid release tag '${RELEASE_TAG}': expected canonical semver tag 'v<major>.<minor>.<patch>' or 'v<major>.<minor>.<patch>-<prerelease>'." >&2
+            exit 1
+          fi
+          HAS_REMOTE_TAG="false"
+          if git ls-remote --exit-code --tags origin "refs/tags/${RELEASE_TAG}" >/dev/null 2>&1; then
+            git fetch --no-tags --depth=1 origin "+refs/tags/${RELEASE_TAG}:refs/tags/${RELEASE_TAG}"
+            git checkout --detach "refs/tags/${RELEASE_TAG}"
+            HAS_REMOTE_TAG="true"
+          fi
+          echo "tag=${RELEASE_TAG}" >> "$GITHUB_OUTPUT"
+          echo "target_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "has_remote_tag=${HAS_REMOTE_TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Verify release tag strictly matches package.json, plugin.json & sidecar.json
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ steps.resolve_tag.outputs.tag }}
+        run: |
+          node --input-type=module -e '
+            import fs from "node:fs";
+            import { parseSemver } from "./lib/updater.mjs";
+            const tag = String(process.env.RELEASE_TAG || "").trim();
+            const parsed = parseSemver(tag);
+            if (!tag.startsWith("v") || !parsed || tag !== `v${parsed.clean}`) {
+              console.error(`Invalid release tag "${tag}": expected canonical semver tag "v<version>"`);
+              process.exit(1);
+            }
+            const expectedVer = parsed.clean;
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+            const plugin = JSON.parse(fs.readFileSync("plugin.json", "utf8"));
+            const sidecar = JSON.parse(fs.readFileSync("sidecars/bridge/sidecar.json", "utf8"));
+            const sidecarVer = sidecar?.env?.AGY_CODEX_BRIDGE_VERSION;
+            if (pkg.version !== expectedVer || plugin.version !== expectedVer || sidecarVer !== expectedVer) {
+              console.error(
+                `Tag mismatch: tag=${tag}, package.json=${pkg.version}, plugin.json=${plugin.version}, sidecar.json=${sidecarVer}`
+              );
+              process.exit(1);
+            }
+            console.log(`Verified release tag ${tag} matches package.json, plugin.json & sidecar.json (${expectedVer})`);
+          '
+
+      - name: Verify Node >= 22.13 and built-in node:sqlite
+        shell: bash
+        run: |
+          node --version
+          node -e "const s = process.getBuiltinModule?.('node:sqlite') || require('node:sqlite'); if (!s?.DatabaseSync) process.exit(1);"
+
+      - name: Run full unit & e2e test suite
+        run: node --test
+
+  release:
+    name: Build, Attest & Publish Release
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+
+    steps:
+      - name: Checkout exact tested commit SHA
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.test.outputs.target_sha }}
+
+      - name: Verify tested commit SHA and remote tag consistency
+        id: resolve_tag
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.test.outputs.tag }}
+          TESTED_SHA: ${{ needs.test.outputs.target_sha }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]; then
+            echo "::error::Invalid release tag '${RELEASE_TAG}'" >&2
+            exit 1
+          fi
+          HEAD_SHA="$(git rev-parse HEAD)"
+          if [[ "$HEAD_SHA" != "$TESTED_SHA" ]]; then
+            echo "::error::Checked-out SHA (${HEAD_SHA}) does not match tested SHA (${TESTED_SHA})." >&2
+            exit 1
+          fi
+          HAS_REMOTE_TAG="false"
+          if git ls-remote --exit-code --tags origin "refs/tags/${RELEASE_TAG}" >/dev/null 2>&1; then
+            git fetch --no-tags --depth=1 origin "+refs/tags/${RELEASE_TAG}:refs/tags/${RELEASE_TAG}"
+            TAG_COMMIT_SHA="$(git rev-parse "refs/tags/${RELEASE_TAG}^{commit}")"
+            if [[ "$TAG_COMMIT_SHA" != "$TESTED_SHA" ]]; then
+              echo "::error::Remote tag ${RELEASE_TAG} moved to ${TAG_COMMIT_SHA}, which differs from tested SHA ${TESTED_SHA}." >&2
+              exit 1
+            fi
+            HAS_REMOTE_TAG="true"
+          fi
+          echo "tag=${RELEASE_TAG}" >> "$GITHUB_OUTPUT"
+          echo "target_sha=${TESTED_SHA}" >> "$GITHUB_OUTPUT"
+          echo "has_remote_tag=${HAS_REMOTE_TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Build deterministic release artifacts & verify SHA-256 sums
+        id: build
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ steps.resolve_tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          node ./scripts/build-release.mjs --expect-tag "$RELEASE_TAG"
+          (
+            cd dist
+            sha256sum -c "agy-codex-bridge-${RELEASE_TAG}.bundle.gz.sha256"
+            sha256sum -c "SHA256SUMS.txt"
+          )
+          echo "tag=${RELEASE_TAG}" >> "$GITHUB_OUTPUT"
+          if [[ "$RELEASE_TAG" == *-* ]]; then
+            echo "prerelease=true" >> "$GITHUB_OUTPUT"
+            echo "draft=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "prerelease=false" >> "$GITHUB_OUTPUT"
+            echo "draft=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Inspect existing GitHub Releases before attestation & upload
+        id: check_existing
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ steps.build.outputs.tag }}
+          EVENT_NAME: ${{ github.event_name }}
+          FULL_REF: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
+            | RELEASE_TAG="$RELEASE_TAG" EVENT_NAME="$EVENT_NAME" FULL_REF="$FULL_REF" node --input-type=module -e '
+              import { createHash } from "node:crypto";
+              import fs from "node:fs";
+              const pages = JSON.parse(fs.readFileSync(0, "utf8") || "[]");
+              const list = Array.isArray(pages) ? pages.flat() : [];
+              const tag = process.env.RELEASE_TAG;
+              const eventName = process.env.EVENT_NAME || "";
+              const fullRef = process.env.FULL_REF || "";
+              const expectedAssets = [
+                `agy-codex-bridge-${tag}.bundle.gz`,
+                `agy-codex-bridge-${tag}.bundle.gz.sha256`,
+                `agy-codex-bridge-${tag}.zip`,
+                "SHA256SUMS.txt"
+              ];
+              const matches = list.filter(r => r && r.tag_name === tag);
+              const published = matches.find(r => !r.draft);
+              if (published) {
+                const uploadedAssets = (Array.isArray(published.assets) ? published.assets : [])
+                  .filter(a => a && (!a.state || a.state === "uploaded"));
+                const uploadedNames = new Set(uploadedAssets.map(a => a.name));
+                const hasAllAssets = expectedAssets.every(name => uploadedNames.has(name));
+                let digestsMatch = true;
+                if (hasAllAssets) {
+                  for (const assetName of expectedAssets) {
+                    const localSha = createHash("sha256").update(fs.readFileSync(`dist/${assetName}`)).digest("hex");
+                    const remoteAsset = uploadedAssets.find(a => a.name === assetName);
+                    if (typeof remoteAsset?.digest === "string" && /^sha256:[0-9a-f]{64}$/i.test(remoteAsset.digest)) {
+                      if (remoteAsset.digest.slice(7).toLowerCase() !== localSha) {
+                        digestsMatch = false;
+                      }
+                    }
+                  }
+                }
+                if (eventName === "push" && fullRef.startsWith("refs/tags/v") && hasAllAssets && digestsMatch) {
+                  console.log(`Release ${tag} was already published (e.g. from Draft publish) with all verified assets (${published.html_url || published.id}); skipping duplicate attestation and upload.`);
+                  fs.appendFileSync(process.env.GITHUB_OUTPUT, "skip_existing_published=true\ndraft_ids=\n");
+                  process.exit(0);
+                }
+                console.error(`Release ${tag} is already published (${published.html_url || published.id}); refusing to overwrite published release assets or revert to draft.`);
+                process.exit(1);
+              }
+              const draftIds = matches.filter(d => d.draft && d.id).map(d => String(d.id)).join(",");
+              fs.appendFileSync(process.env.GITHUB_OUTPUT, `skip_existing_published=false\ndraft_ids=${draftIds}\n`);
+            '
+
+      - name: Generate SLSA build provenance attestation
+        if: steps.check_existing.outputs.skip_existing_published != 'true'
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/agy-codex-bridge-${{ steps.build.outputs.tag }}.bundle.gz
+            dist/agy-codex-bridge-${{ steps.build.outputs.tag }}.bundle.gz.sha256
+            dist/agy-codex-bridge-${{ steps.build.outputs.tag }}.zip
+            dist/SHA256SUMS.txt
+
+      - name: Create GitHub Release (refusing published mutation, replacing only unpublished drafts)
+        if: steps.check_existing.outputs.skip_existing_published != 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ steps.build.outputs.tag }}
+          IS_PRERELEASE: ${{ steps.build.outputs.prerelease }}
+          IS_DRAFT: ${{ steps.build.outputs.draft }}
+          TARGET_SHA: ${{ steps.resolve_tag.outputs.target_sha }}
+          HAS_REMOTE_TAG: ${{ steps.resolve_tag.outputs.has_remote_tag }}
+          DRAFT_IDS: ${{ steps.check_existing.outputs.draft_ids }}
+        run: |
+          set -euo pipefail
+          ASSETS=(
+            "dist/agy-codex-bridge-${RELEASE_TAG}.bundle.gz"
+            "dist/agy-codex-bridge-${RELEASE_TAG}.bundle.gz.sha256"
+            "dist/agy-codex-bridge-${RELEASE_TAG}.zip"
+            "dist/SHA256SUMS.txt"
+          )
+
+          if [[ -n "${DRAFT_IDS:-}" ]]; then
+            IFS=',' read -ra DRAFT_ID_ARRAY <<< "$DRAFT_IDS"
+            for draft_id in "${DRAFT_ID_ARRAY[@]}"; do
+              [[ -z "$draft_id" ]] && continue
+              echo "Removing incomplete/stale unpublished draft release id=${draft_id} for ${RELEASE_TAG}..."
+              gh api --method DELETE "repos/${GITHUB_REPOSITORY}/releases/${draft_id}"
+            done
+          fi
+
+          CREATE_FLAGS=(
+            --repo "$GITHUB_REPOSITORY"
+            --target "$TARGET_SHA"
+            --title "Agy Codex Bridge ${RELEASE_TAG}"
+            --generate-notes
+          )
+          if [[ "$HAS_REMOTE_TAG" == "true" ]]; then
+            CREATE_FLAGS+=(--verify-tag)
+          fi
+          if [[ "$IS_PRERELEASE" == "true" ]]; then
+            # Beta / RC tags (containing '-'): prerelease: true, draft: false (auto-publishes immediately)
+            CREATE_FLAGS+=(--prerelease)
+          else
+            # Official Stable tags (no '-'): prerelease: false, draft: true (saved as Draft for final maintainer review)
+            CREATE_FLAGS+=(--draft)
+          fi
+          gh release create "$RELEASE_TAG" "${ASSETS[@]}" "${CREATE_FLAGS[@]}"
