@@ -2,10 +2,13 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import {
   chmodSync,
+  copyFileSync,
   existsSync,
+  linkSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  rmdirSync,
   rmSync,
   symlinkSync,
   writeFileSync
@@ -58,6 +61,41 @@ function withTempDir(fn) {
         rmSync(dir, { recursive: true, force: true, maxRetries: 6, retryDelay: 50 });
       } catch {}
     });
+}
+
+function writeTempWindowsUninstallRegistry(keyPath, values) {
+  const esc = s => String(s).replaceAll("'", "''");
+  const lines = [`New-Item -Path 'Registry::${esc(keyPath)}' -Force | Out-Null`];
+  for (const [name, val] of Object.entries(values)) {
+    lines.push(`Set-ItemProperty -LiteralPath 'Registry::${esc(keyPath)}' -Name '${esc(name)}' -Value '${esc(val)}'`);
+  }
+  const encoded = Buffer.from(lines.join('; '), 'utf16le').toString('base64');
+  const res = spawnSync(
+    'powershell.exe',
+    ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded],
+    { encoding: 'utf8', windowsHide: true, timeout: 8000 }
+  );
+  assert.equal(res.status, 0, `Failed to write temp Uninstall registry key: ${res.stderr || res.stdout}`);
+}
+
+function createRunnableMockAntigravityDir(targetDir) {
+  if (process.versions.electron) {
+    mkdirSync(dirname(targetDir), { recursive: true });
+    symlinkSync(dirname(process.execPath), targetDir, 'junction');
+    return () => {
+      try { rmdirSync(targetDir); } catch {}
+    };
+  }
+  mkdirSync(targetDir, { recursive: true });
+  const targetExe = join(targetDir, 'Antigravity.exe');
+  try {
+    linkSync(process.execPath, targetExe);
+  } catch {
+    copyFileSync(process.execPath, targetExe);
+  }
+  return () => {
+    try { rmSync(targetDir, { recursive: true, force: true }); } catch {}
+  };
 }
 
 test('Windows custom drive discovery: parses NSIS/InnoSetup Registry Uninstall + running process paths in paths.mjs, worker.mjs, and install.ps1', () => withTempDir(async dir => {
@@ -173,38 +211,53 @@ test('Windows custom drive discovery: parses NSIS/InnoSetup Registry Uninstall +
   assert.deepEqual(resolvedApi.prefixArgs, ['agentapi']);
 
   // 4. On Windows: run real install.ps1 with empty LOCALAPPDATA, empty APPDATA, and NO node on PATH!
+  // Seed a temporary HKCU Uninstall Registry entry with a runnable Antigravity.exe so this test
+  // exercises real Registry fallback discovery even on clean CI runners without Antigravity installed.
   if (process.platform === 'win32') {
     const winHome = join(dir, 'ps1-custom-home');
     const winCodexHome = join(winHome, '.codex');
     mkdirSync(winCodexHome, { recursive: true });
-    const sysRoot = process.env.SystemRoot || 'C:\\Windows';
-    const strippedEnv = {
-      ...process.env,
-      ANTIGRAVITY_APP_DATA_DIR: '',
-      ANTIGRAVITY_SIDECAR_APP_DATA_DIR: '',
-      ANTIGRAVITY_EXECUTABLE_DATA_DIR: '',
-      LOCALAPPDATA: join(dir, 'empty-localappdata'),
-      APPDATA: join(dir, 'empty-appdata'),
-      PATH: `${sysRoot}\\System32;${sysRoot};${sysRoot}\\System32\\Wbem;${sysRoot}\\System32\\WindowsPowerShell\\v1.0`
-    };
-    const psRes = spawnSync(
-      'powershell.exe',
-      [
-        '-NoProfile',
-        '-ExecutionPolicy',
-        'Bypass',
-        '-File',
-        join(SOURCE_DIR, 'install.ps1'),
-        '--home',
-        winHome,
-        '--codex-home',
-        winCodexHome
-      ],
-      { encoding: 'utf8', windowsHide: true, timeout: 25000, env: strippedEnv }
-    );
-    assert.equal(psRes.status, 0, `install.ps1 fallback discovery failed: ${psRes.stderr || psRes.stdout}`);
-    assert.match(psRes.stdout, /快速上手（3 步一对一连通）/);
-    assert.match(psRes.stdout, /首次安装插件后，请在 Codex 中新建一条对话（或重开 Codex）以加载刚写入 config\.toml 的 codex_bridge 工具/);
+    const mockRegAppDir = join(dir, 'custom-drive-registry', 'Antigravity');
+    const cleanupMockApp = createRunnableMockAntigravityDir(mockRegAppDir);
+    const tempFallbackKey = `HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\AgyBridgePs1Fallback_${process.pid}_${Date.now()}`;
+    try {
+      writeTempWindowsUninstallRegistry(tempFallbackKey, {
+        DisplayName: 'Antigravity Custom Drive Fallback Test',
+        InstallLocation: mockRegAppDir
+      });
+      const sysRoot = process.env.SystemRoot || 'C:\\Windows';
+      const strippedEnv = {
+        ...process.env,
+        ANTIGRAVITY_APP_DATA_DIR: '',
+        ANTIGRAVITY_SIDECAR_APP_DATA_DIR: '',
+        ANTIGRAVITY_EXECUTABLE_DATA_DIR: '',
+        ANTIGRAVITY_AGENTAPI_EXE: '',
+        LOCALAPPDATA: join(dir, 'empty-localappdata'),
+        APPDATA: join(dir, 'empty-appdata'),
+        PATH: `${sysRoot}\\System32;${sysRoot};${sysRoot}\\System32\\Wbem;${sysRoot}\\System32\\WindowsPowerShell\\v1.0`
+      };
+      const psRes = spawnSync(
+        'powershell.exe',
+        [
+          '-NoProfile',
+          '-ExecutionPolicy',
+          'Bypass',
+          '-File',
+          join(SOURCE_DIR, 'install.ps1'),
+          '--home',
+          winHome,
+          '--codex-home',
+          winCodexHome
+        ],
+        { encoding: 'utf8', windowsHide: true, timeout: 25000, env: strippedEnv }
+      );
+      assert.equal(psRes.status, 0, `install.ps1 fallback discovery failed: ${psRes.stderr || psRes.stdout}`);
+      assert.match(psRes.stdout, /快速上手（3 步一对一连通）/);
+      assert.match(psRes.stdout, /首次安装插件后，请在 Codex 中新建一条对话（或重开 Codex）以加载刚写入 config\.toml 的 codex_bridge 工具/);
+    } finally {
+      spawnSync('reg.exe', ['delete', tempFallbackKey, '/f'], { windowsHide: true, timeout: 4000 });
+      cleanupMockApp();
+    }
   }
 }));
 
@@ -712,25 +765,27 @@ test('doctor TOML edge cases & Windows non-ASCII custom-drive discovery + hook w
   assert.deepEqual(parsedExpand.installDirs, ['D:\\软件测试\\Antigravity']);
   assert.deepEqual(parsedExpand.antigravityExes, ['D:\\软件测试\\Antigravity\\Antigravity.exe']);
 
-  // 3. Real Windows UTF-8 Registry Chinese path discovery + pure-ASCII %ANTIGRAVITY_AGENTAPI_EXE% hook fallback + install.ps1 --doctor
+  // 3. Real Windows UTF-8 Registry multi-script Unicode path discovery + pure-ASCII %ANTIGRAVITY_AGENTAPI_EXE% hook fallback + install.ps1 --doctor
+  // Mixing Simplified Chinese + Korean ensures characters outside EVERY legacy Windows OEM codepage (CP437/CP1252/CP936/CP949).
   if (process.platform === 'win32') {
-    const cjkCustomDir = join(dir, '软件测试盘', 'Antigravity');
+    const cjkCustomDir = join(dir, '软件测试盘_한국어', 'Antigravity');
     const cjkLsBin = join(cjkCustomDir, 'resources', 'bin', 'language_server.exe');
     mkdirSync(dirname(cjkLsBin), { recursive: true });
     writeFileSync(cjkLsBin, 'stub', 'utf8');
 
-    const tempUninstallKey = `HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\AgyBridgeTest_${ process.pid }_${ Date.now() }`;
+    const mockDoctorAppDir = join(dir, 'doctor-fallback-app', 'Antigravity');
+    const cleanupMockDoctorApp = createRunnableMockAntigravityDir(mockDoctorAppDir);
+    const tempUninstallKey = `HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\AgyBridgeTest_${process.pid}_${Date.now()}`;
+    const tempDoctorFallbackKey = `HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\AgyBridgeDocRun_${process.pid}_${Date.now()}`;
     try {
-      spawnSync(
-        'powershell.exe',
-        [
-          '-NoProfile',
-          '-NonInteractive',
-          '-Command',
-          `New-Item -Path 'Registry::${tempUninstallKey}' -Force | Out-Null; Set-ItemProperty -LiteralPath 'Registry::${tempUninstallKey}' -Name 'DisplayName' -Value 'Antigravity Test CJK'; Set-ItemProperty -LiteralPath 'Registry::${tempUninstallKey}' -Name 'DisplayIcon' -Value '${join(cjkCustomDir, 'Antigravity.exe').replaceAll("'", "''")},0'`
-        ],
-        { windowsHide: true, timeout: 6000 }
-      );
+      writeTempWindowsUninstallRegistry(tempUninstallKey, {
+        DisplayName: 'Antigravity Test CJK',
+        DisplayIcon: `${join(cjkCustomDir, 'Antigravity.exe')},0`
+      });
+      writeTempWindowsUninstallRegistry(tempDoctorFallbackKey, {
+        DisplayName: 'Antigravity Doctor Fallback Test',
+        InstallLocation: mockDoctorAppDir
+      });
       clearWindowsAntigravityDiscoveryCache();
       const liveDiscovered = discoverWindowsAntigravityPaths({
         home: join(dir, 'empty-home'),
@@ -745,76 +800,78 @@ test('doctor TOML edge cases & Windows non-ASCII custom-drive discovery + hook w
         liveDiscovered.installDirs.some(d => d.toLowerCase() === cjkCustomDir.toLowerCase()),
         `Expected UTF-8 CJK Registry path ${cjkCustomDir} in ${JSON.stringify(liveDiscovered.installDirs)}`
       );
+
+      // Verify install.ps1 --doctor --json works with stripped PATH (no standalone node)
+      const sysRoot = process.env.SystemRoot || 'C:\\Windows';
+      const docPs = spawnSync(
+        'powershell.exe',
+        [
+          '-NoProfile',
+          '-ExecutionPolicy',
+          'Bypass',
+          '-File',
+          join(SOURCE_DIR, 'install.ps1'),
+          '--doctor',
+          '--home',
+          bracketHome,
+          '--codex-home',
+          bracketCodexHome,
+          '--json'
+        ],
+        {
+          encoding: 'utf8',
+          windowsHide: true,
+          timeout: 20000,
+          env: {
+            ...process.env,
+            ANTIGRAVITY_APP_DATA_DIR: '',
+            ANTIGRAVITY_SIDECAR_APP_DATA_DIR: '',
+            ANTIGRAVITY_EXECUTABLE_DATA_DIR: '',
+            PATH: `${sysRoot}\\System32;${sysRoot};${sysRoot}\\System32\\Wbem;${sysRoot}\\System32\\WindowsPowerShell\\v1.0`
+          }
+        }
+      );
+      assert.equal(docPs.status, 0, docPs.stderr || docPs.stdout);
+      const docPsJson = JSON.parse(docPs.stdout.trim());
+      assert.equal(docPsJson.checks.find(c => c.id === 'codex_config')?.status, 'pass');
+
+      // Single-argument `install.ps1 --doctor` (PowerShell 1-element array unrolling regression guard)
+      const cleanDocEnv = { ...process.env };
+      delete cleanDocEnv.ANTIGRAVITY_APP_DATA_DIR;
+      delete cleanDocEnv.ANTIGRAVITY_SIDECAR_APP_DATA_DIR;
+      delete cleanDocEnv.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+      const singleArgDocPs = spawnSync(
+        'powershell.exe',
+        [
+          '-NoProfile',
+          '-ExecutionPolicy',
+          'Bypass',
+          '-File',
+          join(SOURCE_DIR, 'install.ps1'),
+          '--doctor'
+        ],
+        {
+          encoding: 'utf8',
+          windowsHide: true,
+          timeout: 20000,
+          env: {
+            ...cleanDocEnv,
+            USERPROFILE: bracketHome,
+            HOME: bracketHome,
+            CODEX_HOME: bracketCodexHome,
+            AGY_CODEX_BRIDGE_DB: inst.dbPath,
+            PATH: `${sysRoot}\\System32;${sysRoot};${sysRoot}\\System32\\Wbem;${sysRoot}\\System32\\WindowsPowerShell\\v1.0`
+          }
+        }
+      );
+      assert.equal(singleArgDocPs.status, 0, singleArgDocPs.stderr || singleArgDocPs.stdout);
+      assert.match(singleArgDocPs.stdout, /环境自检 \(Doctor\)/);
     } finally {
       spawnSync('reg.exe', ['delete', tempUninstallKey, '/f'], { windowsHide: true, timeout: 4000 });
+      spawnSync('reg.exe', ['delete', tempDoctorFallbackKey, '/f'], { windowsHide: true, timeout: 4000 });
+      cleanupMockDoctorApp();
       clearWindowsAntigravityDiscoveryCache();
     }
-
-    // Verify install.ps1 --doctor --json works with stripped PATH (no standalone node)
-    const sysRoot = process.env.SystemRoot || 'C:\\Windows';
-    const docPs = spawnSync(
-      'powershell.exe',
-      [
-        '-NoProfile',
-        '-ExecutionPolicy',
-        'Bypass',
-        '-File',
-        join(SOURCE_DIR, 'install.ps1'),
-        '--doctor',
-        '--home',
-        bracketHome,
-        '--codex-home',
-        bracketCodexHome,
-        '--json'
-      ],
-      {
-        encoding: 'utf8',
-        windowsHide: true,
-        timeout: 20000,
-        env: {
-          ...process.env,
-          ANTIGRAVITY_APP_DATA_DIR: '',
-          ANTIGRAVITY_SIDECAR_APP_DATA_DIR: '',
-          ANTIGRAVITY_EXECUTABLE_DATA_DIR: '',
-          PATH: `${sysRoot}\\System32;${sysRoot};${sysRoot}\\System32\\Wbem;${sysRoot}\\System32\\WindowsPowerShell\\v1.0`
-        }
-      }
-    );
-    assert.equal(docPs.status, 0, docPs.stderr || docPs.stdout);
-    const docPsJson = JSON.parse(docPs.stdout.trim());
-    assert.equal(docPsJson.checks.find(c => c.id === 'codex_config')?.status, 'pass');
-
-    // Single-argument `install.ps1 --doctor` (PowerShell 1-element array unrolling regression guard)
-    const cleanDocEnv = { ...process.env };
-    delete cleanDocEnv.ANTIGRAVITY_APP_DATA_DIR;
-    delete cleanDocEnv.ANTIGRAVITY_SIDECAR_APP_DATA_DIR;
-    delete cleanDocEnv.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
-    const singleArgDocPs = spawnSync(
-      'powershell.exe',
-      [
-        '-NoProfile',
-        '-ExecutionPolicy',
-        'Bypass',
-        '-File',
-        join(SOURCE_DIR, 'install.ps1'),
-        '--doctor'
-      ],
-      {
-        encoding: 'utf8',
-        windowsHide: true,
-        timeout: 20000,
-        env: {
-          ...cleanDocEnv,
-          USERPROFILE: bracketHome,
-          HOME: bracketHome,
-          CODEX_HOME: bracketCodexHome,
-          AGY_CODEX_BRIDGE_DB: inst.dbPath,
-          PATH: `${sysRoot}\\System32;${sysRoot};${sysRoot}\\System32\\Wbem;${sysRoot}\\System32\\WindowsPowerShell\\v1.0`
-        }
-      }
-    );
-    assert.equal(singleArgDocPs.status, 0, singleArgDocPs.stderr || singleArgDocPs.stdout);
-    assert.match(singleArgDocPs.stdout, /环境自检 \(Doctor\)/);
   } else {
     const docSh = spawnSync(
       'sh',

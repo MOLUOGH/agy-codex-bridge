@@ -1097,11 +1097,97 @@ test('installer hardening (H3, M1, M2, M7, L1): PID identity check, cross-platfo
         '-ExecutionPolicy',
         'Bypass',
         '-Command',
-        `$env:NODE_USE_ENV_PROXY = '1'; & '${join(SOURCE_DIR, 'install.ps1').replaceAll("'", "''")}' --home '${l1Home.replaceAll("'", "''")}' --codex-home '${l1Codex.replaceAll("'", "''")}' --skip-codex --json | Out-Null; Write-Output "PROXY_AFTER=$env:NODE_USE_ENV_PROXY"`
+        `$env:NODE_USE_ENV_PROXY = '1'; & '${join(SOURCE_DIR, 'install.ps1').replaceAll("'", "''")}' --home '${l1Home.replaceAll("'", "''")}' --codex-home '${l1Codex.replaceAll("'", "''")}' --skip-codex --json | Out-Null; Write-Output "INSTALL_EXIT=$LASTEXITCODE"; Write-Output "PROXY_AFTER=$env:NODE_USE_ENV_PROXY"`
       ],
       { encoding: 'utf8', windowsHide: true, timeout: 25000 }
     );
     assert.equal(psEnvCheck.status, 0, psEnvCheck.stderr || psEnvCheck.stdout);
+    assert.match(psEnvCheck.stdout, /INSTALL_EXIT=0/);
     assert.match(psEnvCheck.stdout, /PROXY_AFTER=1/);
+
+    // 6. Multi-node PATH array bug & headless FreeConsole() UTF-8 regression guards for install.ps1
+    const multiNode1 = join(dir, 'multi-node-old');
+    const multiNode2 = join(dir, 'multi-node-new');
+    mkdirSync(multiNode1, { recursive: true });
+    mkdirSync(multiNode2, { recursive: true });
+    writeFileSync(join(multiNode1, 'node.cmd'), '@echo off\r\necho v18.19.0\r\nexit /b 0\r\n', 'ascii');
+    writeFileSync(
+      join(multiNode2, 'node.cmd'),
+      [
+        '@echo off',
+        ...(process.versions.electron ? ['set "ELECTRON_RUN_AS_NODE=1"'] : []),
+        '"%AGY_TEST_EXEC%" %*',
+        'exit /b %ERRORLEVEL%',
+        ''
+      ].join('\r\n'),
+      'ascii'
+    );
+    const multiHome = join(dir, 'multi-node-home');
+    const multiCodex = join(multiHome, '.codex');
+    mkdirSync(multiCodex, { recursive: true });
+    const multiNodeRes = spawnSync(
+      'powershell.exe',
+      [
+        '-NoProfile',
+        '-ExecutionPolicy',
+        'Bypass',
+        '-File',
+        join(SOURCE_DIR, 'install.ps1'),
+        '--home',
+        multiHome,
+        '--codex-home',
+        multiCodex,
+        '--skip-codex',
+        '--json'
+      ],
+      {
+        encoding: 'utf8',
+        windowsHide: true,
+        timeout: 25000,
+        env: {
+          ...process.env,
+          AGY_TEST_EXEC: process.execPath,
+          ANTIGRAVITY_APP_DATA_DIR: '',
+          ANTIGRAVITY_SIDECAR_APP_DATA_DIR: '',
+          ANTIGRAVITY_EXECUTABLE_DATA_DIR: '',
+          ANTIGRAVITY_AGENTAPI_EXE: '',
+          LOCALAPPDATA: join(dir, 'multi-empty-local'),
+          APPDATA: join(dir, 'multi-empty-roaming'),
+          PATH: `${multiNode1};${multiNode2};${sysRoot}\\System32;${sysRoot};${sysRoot}\\System32\\Wbem;${sysRoot}\\System32\\WindowsPowerShell\\v1.0`
+        }
+      }
+    );
+    assert.equal(multiNodeRes.status, 0, `install.ps1 multi-node PATH failed: ${multiNodeRes.stderr || multiNodeRes.stdout}`);
+    const multiNodeJson = JSON.parse(multiNodeRes.stdout.trim().split(/\r?\n/).pop());
+    assert.equal(multiNodeJson.pluginId, 'agy-codex-bridge');
+
+    // Headless FreeConsole() UTF-8 round-trip guard (outside BOTH CP1252 and CP936)
+    const headlessHome = join(dir, 'headless_软件_한국어');
+    const headlessCodex = join(headlessHome, '.codex');
+    mkdirSync(headlessCodex, { recursive: true });
+    const escPs = s => String(s).replaceAll("'", "''");
+    const headlessCmd = [
+      'Add-Type -Name AgyK32 -Namespace AgyW -MemberDefinition \'[DllImport("kernel32.dll")] public static extern bool FreeConsole();\'',
+      '[AgyW.AgyK32]::FreeConsole() | Out-Null',
+      `& '${escPs(join(SOURCE_DIR, 'install.ps1'))}' --home '${escPs(headlessHome)}' --codex-home '${escPs(headlessCodex)}' --skip-codex --json`
+    ].join('; ');
+    const headlessRes = spawnSync(
+      'powershell.exe',
+      [
+        '-NoProfile',
+        '-ExecutionPolicy',
+        'Bypass',
+        '-EncodedCommand',
+        Buffer.from(headlessCmd, 'utf16le').toString('base64')
+      ],
+      { encoding: 'utf8', windowsHide: true, timeout: 25000 }
+    );
+    assert.equal(headlessRes.status, 0, `Headless install.ps1 failed: ${headlessRes.stderr || headlessRes.stdout}`);
+    const headlessJson = JSON.parse(headlessRes.stdout.trim().split(/\r?\n/).pop());
+    assert.equal(
+      headlessJson.installDir,
+      join(resolve(headlessHome), '.gemini', 'config', 'plugins', 'agy-codex-bridge')
+    );
+    assert.equal(existsSync(join(headlessJson.installDir, '.agy-install.json')), true);
   }
 }));

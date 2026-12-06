@@ -1,3 +1,4 @@
+[CmdletBinding(PositionalBinding = $false)]
 param(
   [ValidateSet('Install', 'Uninstall', 'Doctor')][string]$Mode = 'Install',
   [Parameter(ValueFromRemainingArguments = $true)][string[]]$Arguments
@@ -5,11 +6,22 @@ param(
 $ErrorActionPreference = 'Stop'
 
 $fastCandidates = @()
-$nodeCmd = Get-Command node -CommandType Application -ErrorAction SilentlyContinue
-if ($nodeCmd) { $fastCandidates += @{ Path = $nodeCmd.Source; Electron = $false } }
+foreach ($nc in @(Get-Command node -CommandType Application -ErrorAction SilentlyContinue)) {
+  if ($nc -and $nc.Source -and ([string]$nc.Source -match '\.(?:exe|com|cmd|bat)$')) {
+    $fastCandidates += @{ Path = [string]$nc.Source; Electron = $false }
+  }
+}
 
 $appData = if ($env:APPDATA) { $env:APPDATA } else { Join-Path $env:USERPROFILE 'AppData\Roaming' }
 $localAppData = if ($env:LOCALAPPDATA) { $env:LOCALAPPDATA } else { Join-Path $env:USERPROFILE 'AppData\Local' }
+if ($env:ANTIGRAVITY_AGENTAPI_EXE -and ($env:ANTIGRAVITY_AGENTAPI_EXE -match '[\\/]resources[\\/]bin[\\/]language_server[^\\/]*\.exe$')) {
+  $apiBinDir = Split-Path -Parent $env:ANTIGRAVITY_AGENTAPI_EXE
+  $apiResDir = if ($apiBinDir) { Split-Path -Parent $apiBinDir } else { $null }
+  $apiAppDir = if ($apiResDir) { Split-Path -Parent $apiResDir } else { $null }
+  if ($apiAppDir) {
+    $fastCandidates += @{ Path = (Join-Path $apiAppDir 'Antigravity.exe'); Electron = $true }
+  }
+}
 # Prefer direct Antigravity.exe (UTF-16 CreateProcessW) over agy-node.cmd (cmd.exe batch wrapper)
 $fastCandidates += @{ Path = (Join-Path $localAppData 'Programs\antigravity\Antigravity.exe'); Electron = $true }
 
@@ -24,8 +36,9 @@ if (Test-Path -LiteralPath $agyNodeCmd) {
 }
 
 function Test-BridgeNodeCandidate($cand) {
-  if (-not $cand -or -not $cand.Path) { return $false }
-  if (-not (Test-Path -LiteralPath $cand.Path)) { return $false }
+  if (-not $cand -or -not $cand.Path -or ($cand.Path -is [System.Array])) { return $false }
+  $candPath = [string]$cand.Path
+  if (-not (Test-Path -LiteralPath $candPath)) { return $false }
   $prevElectron = $env:ELECTRON_RUN_AS_NODE
   $prevNoWarn = $env:NODE_NO_WARNINGS
   $prevEap = $ErrorActionPreference
@@ -34,7 +47,7 @@ function Test-BridgeNodeCandidate($cand) {
     if ($cand.Electron) { $env:ELECTRON_RUN_AS_NODE = '1' }
     $env:NODE_NO_WARNINGS = '1'
     # Pipe output so Windows PowerShell 5.1 attaches stdout/wait handles to GUI-subsystem Electron binaries
-    $ver = (& $cand.Path --version 2>$null | ForEach-Object { "$_" }) -join ''
+    $ver = (& $candPath --version 2>$null | ForEach-Object { "$_" }) -join ''
     if ($LASTEXITCODE -eq 0 -and "$ver".Trim() -match '^v(\d+)\.(\d+)\.\d+') {
       $maj = [int]$Matches[1]
       $min = [int]$Matches[2]
@@ -90,49 +103,77 @@ function Get-FallbackAntigravityCandidates {
     }
   } catch {}
 
-  # 2. Probe Windows Registry Uninstall entries (HKCU / HKLM / WOW6432Node) for custom drive installs (e.g. D:\)
-  $regPaths = @(
-    'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*',
-    'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*',
-    'HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*'
+  # 2. Probe Windows Registry Uninstall entries (HKCU / HKLM / WOW6432Node) via .NET Registry API
+  # (fast on hosts with many installed packages and preserves full UTF-16LE Unicode paths)
+  $regHives = @(
+    @([Microsoft.Win32.Registry]::CurrentUser, 'Software\Microsoft\Windows\CurrentVersion\Uninstall'),
+    @([Microsoft.Win32.Registry]::LocalMachine, 'Software\Microsoft\Windows\CurrentVersion\Uninstall'),
+    @([Microsoft.Win32.Registry]::LocalMachine, 'Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall')
   )
-  try {
-    $entries = Get-ItemProperty -Path $regPaths -ErrorAction SilentlyContinue | Where-Object {
-      $_.DisplayName -match 'Antigravity' -or
-      $_.DisplayIcon -match 'Antigravity\.exe' -or
-      $_.UninstallString -match 'Antigravity'
-    }
-    foreach ($entry in $entries) {
-      foreach ($dirProp in @($entry.InstallLocation, $entry.'Inno Setup: App Path')) {
-        if (-not [string]::IsNullOrWhiteSpace($dirProp)) {
-          $cleanDir = "$dirProp".Trim().Trim('"').TrimEnd('\', '/')
-          if ($cleanDir) { & $addExe (Join-Path $cleanDir 'Antigravity.exe') $true }
+  foreach ($hiveSpec in $regHives) {
+    try {
+      $baseKey = $hiveSpec[0].OpenSubKey($hiveSpec[1])
+      if (-not $baseKey) { continue }
+      try {
+        foreach ($subName in $baseKey.GetSubKeyNames()) {
+          try {
+            $subKey = $baseKey.OpenSubKey($subName)
+            if (-not $subKey) { continue }
+            try {
+              $dispName = [string]$subKey.GetValue('DisplayName', '')
+              $dispIcon = [string]$subKey.GetValue('DisplayIcon', '')
+              $uninstStr = [string]$subKey.GetValue('UninstallString', '')
+              $quietUninst = [string]$subKey.GetValue('QuietUninstallString', '')
+              if (
+                $dispName -match 'Antigravity' -or
+                $dispIcon -match 'Antigravity\.exe' -or
+                $uninstStr -match 'Antigravity' -or
+                $quietUninst -match 'Antigravity' -or
+                $subName -match 'Antigravity'
+              ) {
+                foreach ($dirProp in @([string]$subKey.GetValue('InstallLocation', ''), [string]$subKey.GetValue('Inno Setup: App Path', ''))) {
+                  if (-not [string]::IsNullOrWhiteSpace($dirProp)) {
+                    $cleanDir = $dirProp.Trim().Trim('"').TrimEnd('\', '/')
+                    if ($cleanDir) { & $addExe (Join-Path $cleanDir 'Antigravity.exe') $true }
+                  }
+                }
+                if (-not [string]::IsNullOrWhiteSpace($dispIcon)) {
+                  $iconPath = $dispIcon.Trim() -replace ',\s*-?\d+\s*$', ''
+                  $iconPath = $iconPath.Trim('"')
+                  if ($iconPath -match 'Antigravity\.exe$') {
+                    & $addExe $iconPath $true
+                  } elseif ($iconPath -match '\.exe$') {
+                    $iconDir = Split-Path -Parent $iconPath
+                    if ($iconDir) { & $addExe (Join-Path $iconDir 'Antigravity.exe') $true }
+                  }
+                }
+                foreach ($uninstRaw in @($uninstStr, $quietUninst)) {
+                  if (-not [string]::IsNullOrWhiteSpace($uninstRaw)) {
+                    $rawStr = $uninstRaw.Trim()
+                    if ($rawStr -match '^(?:"([^"]+\.exe)"|([^\r\n"]*?\.exe))(?:\s|$)') {
+                      $uninstExe = if ($Matches[1]) { $Matches[1] } else { $Matches[2] }
+                      $uninstDir = Split-Path -Parent $uninstExe
+                      if ($uninstDir) { & $addExe (Join-Path $uninstDir 'Antigravity.exe') $true }
+                    }
+                  }
+                }
+              }
+            } finally {
+              $subKey.Dispose()
+            }
+          } catch {}
         }
+      } finally {
+        $baseKey.Dispose()
       }
-      if (-not [string]::IsNullOrWhiteSpace($entry.DisplayIcon)) {
-        $iconPath = "$($entry.DisplayIcon)".Trim() -replace ',\s*-?\d+\s*$', ''
-        $iconPath = $iconPath.Trim('"')
-        if ($iconPath -match 'Antigravity\.exe$') {
-          & $addExe $iconPath $true
-        } elseif ($iconPath -match '\.exe$') {
-          $iconDir = Split-Path -Parent $iconPath
-          if ($iconDir) { & $addExe (Join-Path $iconDir 'Antigravity.exe') $true }
-        }
-      }
-      foreach ($uninstRaw in @($entry.UninstallString, $entry.QuietUninstallString)) {
-        if (-not [string]::IsNullOrWhiteSpace($uninstRaw)) {
-          $rawStr = "$uninstRaw".Trim()
-          if ($rawStr -match '^(?:"([^"]+\.exe)"|([^\r\n"]*?\.exe))(?:\s|$)') {
-            $uninstExe = if ($Matches[1]) { $Matches[1] } else { $Matches[2] }
-            $uninstDir = Split-Path -Parent $uninstExe
-            if ($uninstDir) { & $addExe (Join-Path $uninstDir 'Antigravity.exe') $true }
-          }
-        }
-      }
-    }
-  } catch {}
+    } catch {}
+  }
 
-  # 3. Last-resort agy-node.cmd wrapper
+  # 3. Standard MSI Node.js install path fallback (for shells opened before PATH refresh)
+  $progFiles = if ($env:ProgramFiles) { $env:ProgramFiles } else { 'C:\Program Files' }
+  & $addExe (Join-Path $progFiles 'nodejs\node.exe') $false
+
+  # 4. Last-resort agy-node.cmd wrapper
   & $addExe $agyNodeCmd $false
   return $script:foundList
 }
@@ -140,8 +181,8 @@ function Get-FallbackAntigravityCandidates {
 $selected = $null
 $checkedKeys = @{}
 foreach ($cand in $fastCandidates) {
-  if (-not $cand.Path) { continue }
-  $k = $cand.Path.ToLowerInvariant()
+  if (-not $cand.Path -or ($cand.Path -is [System.Array])) { continue }
+  $k = ([string]$cand.Path).ToLowerInvariant()
   if ($checkedKeys.ContainsKey($k)) { continue }
   $checkedKeys[$k] = $true
   if (Test-BridgeNodeCandidate $cand) {
@@ -152,8 +193,8 @@ foreach ($cand in $fastCandidates) {
 
 if (-not $selected) {
   foreach ($cand in (Get-FallbackAntigravityCandidates)) {
-    if (-not $cand.Path) { continue }
-    $k = $cand.Path.ToLowerInvariant()
+    if (-not $cand.Path -or ($cand.Path -is [System.Array])) { continue }
+    $k = ([string]$cand.Path).ToLowerInvariant()
     if ($checkedKeys.ContainsKey($k)) { continue }
     $checkedKeys[$k] = $true
     if (Test-BridgeNodeCandidate $cand) {
@@ -192,6 +233,91 @@ if ($Mode -eq 'Uninstall') {
   if ($tempDir -and (Test-Path -LiteralPath $tempDir)) { Set-Location -LiteralPath $tempDir }
 }
 
+function Format-Win32Arg([string]$arg) {
+  if ($null -eq $arg -or $arg.Length -eq 0) { return '""' }
+  if ($arg -notmatch '[\s"]') { return $arg }
+  $sb = New-Object System.Text.StringBuilder
+  [void]$sb.Append('"')
+  $bsCount = 0
+  for ($i = 0; $i -lt $arg.Length; $i++) {
+    $ch = $arg[$i]
+    if ($ch -eq '\') {
+      $bsCount++
+    } elseif ($ch -eq '"') {
+      if ($bsCount -gt 0) { [void]$sb.Append('\', $bsCount * 2); $bsCount = 0 }
+      [void]$sb.Append('\"')
+    } else {
+      if ($bsCount -gt 0) { [void]$sb.Append('\', $bsCount); $bsCount = 0 }
+      [void]$sb.Append($ch)
+    }
+  }
+  if ($bsCount -gt 0) { [void]$sb.Append('\', $bsCount * 2) }
+  [void]$sb.Append('"')
+  return $sb.ToString()
+}
+
+# For native .exe runtimes (node.exe / Antigravity.exe), launch via ProcessStartInfo and forward
+# raw UTF-8 streams directly when redirected (immune to headless ERROR_INVALID_HANDLE on
+# [Console]::OutputEncoding and CP437/CP1252 mojibake) without mutating caller env vars.
+if ([string]$selected.Path -notmatch '\.(?:cmd|bat)$') {
+  $psi = New-Object System.Diagnostics.ProcessStartInfo
+  $psi.FileName = [string]$selected.Path
+  [string[]]$allArgs = @([string]$scriptPath) + $childArgs
+  $psi.Arguments = (($allArgs | ForEach-Object { Format-Win32Arg ([string]$_) }) -join ' ')
+  $psi.WorkingDirectory = (Get-Location).ProviderPath
+  $psi.UseShellExecute = $false
+  $psi.CreateNoWindow = $true
+  $psi.RedirectStandardOutput = $true
+  $psi.RedirectStandardError = $true
+  if ($selected.Electron) { $psi.EnvironmentVariables['ELECTRON_RUN_AS_NODE'] = '1' }
+  $psi.EnvironmentVariables['NODE_NO_WARNINGS'] = '1'
+  $psi.EnvironmentVariables['NODE_USE_ENV_PROXY'] = '0'
+
+  $proc = [System.Diagnostics.Process]::Start($psi)
+  $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+  $outRedirected = [Console]::IsOutputRedirected
+  $errRedirected = [Console]::IsErrorRedirected
+  $outDst = $null
+  $errDst = $null
+  $outReader = $null
+  $errReader = $null
+  try {
+    if ($outRedirected) {
+      $outDst = [Console]::OpenStandardOutput()
+      $tOut = $proc.StandardOutput.BaseStream.CopyToAsync($outDst)
+    } else {
+      $outReader = New-Object System.IO.StreamReader($proc.StandardOutput.BaseStream, $utf8NoBom)
+      $tOut = $outReader.ReadToEndAsync()
+    }
+    if ($errRedirected) {
+      $errDst = [Console]::OpenStandardError()
+      $tErr = $proc.StandardError.BaseStream.CopyToAsync($errDst)
+    } else {
+      $errReader = New-Object System.IO.StreamReader($proc.StandardError.BaseStream, $utf8NoBom)
+      $tErr = $errReader.ReadToEndAsync()
+    }
+    $proc.WaitForExit()
+    $tOut.Wait()
+    $tErr.Wait()
+    if ($outRedirected) {
+      $outDst.Flush()
+    } elseif ($tOut.Result) {
+      [Console]::Out.Write($tOut.Result)
+    }
+    if ($errRedirected) {
+      $errDst.Flush()
+    } elseif ($tErr.Result) {
+      [Console]::Error.Write($tErr.Result)
+    }
+    $exitCode = [int]$proc.ExitCode
+  } finally {
+    if ($outReader) { try { $outReader.Dispose() } catch {} }
+    if ($errReader) { try { $errReader.Dispose() } catch {} }
+    try { $proc.Dispose() } catch {}
+  }
+  exit $exitCode
+}
+
 $prevElectronFinal = $env:ELECTRON_RUN_AS_NODE
 $prevNoWarnFinal = $env:NODE_NO_WARNINGS
 $prevUseProxyFinal = $env:NODE_USE_ENV_PROXY
@@ -208,7 +334,7 @@ try {
   # Temporarily set Continue so Windows PowerShell 5.1 does not abort on stderr lines with 2>&1,
   # while piping output so GUI-subsystem Electron binaries attach stdio pipes and block until exit.
   $ErrorActionPreference = 'Continue'
-  & $selected.Path $scriptPath @childArgs 2>&1 | ForEach-Object {
+  & ([string]$selected.Path) $scriptPath @childArgs 2>&1 | ForEach-Object {
     if ($_ -is [System.Management.Automation.ErrorRecord]) {
       [Console]::Error.WriteLine($_.Exception.Message)
     } else {

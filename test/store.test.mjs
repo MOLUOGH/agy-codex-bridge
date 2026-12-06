@@ -47,7 +47,7 @@ function withTempDir(fn) {
   const dir = mkdtempSync(join(tmpdir(), 'agy-bridge-store-test-'));
   return Promise.resolve()
     .then(() => fn(dir))
-    .finally(() => rmSync(dir, { recursive: true, force: true }));
+    .finally(() => rmSync(dir, { recursive: true, force: true, maxRetries: 6, retryDelay: 50 }));
 }
 
 test('store: rejects unbound sendTask and invalid inputs', () => withTempDir(async dir => {
