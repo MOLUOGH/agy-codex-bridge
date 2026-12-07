@@ -1,13 +1,16 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import test from 'node:test';
 import {
   BIND_CODE_TTL_SEC,
   BIND_PREFIX,
   BridgeError,
+  CURRENT_SCHEMA_VERSION,
   MAX_PROMPT,
   MAX_QUEUE_DEPTH,
   authorizeConversation,
@@ -581,4 +584,149 @@ test('store H2 & worker H4: unbindConversation cancels pending jobs without prom
   assert.match(formattedWin, new RegExp(bigJob.task_id));
   // Full untruncated prompt remains intact in SQLite!
   assert.equal(getTaskDetail(dbPath, bigJob.task_id).prompt, hugeQuotesPrompt);
+}));
+
+test('store regressions [HIGH-5, LOW-1]: concurrent multi-process v0.4.0 schema migration race safety and surrogate-safe truncatePreview', () => withTempDir(async dir => {
+  // 1. [HIGH-5] Seed a genuine v0.4.0 SQLite DB (PRAGMA user_version = 0, without client_kind / timeout_sec / runner_pid)
+  const v040DbPath = join(dir, 'v040-concurrent.sqlite3');
+  const seedDb = new DatabaseSync(v040DbPath);
+  try {
+    seedDb.exec(`
+      PRAGMA journal_mode = WAL;
+      PRAGMA user_version = 0;
+      CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      CREATE TABLE authorized_conversations (
+        conversation_id TEXT PRIMARY KEY,
+        label TEXT,
+        workspace TEXT,
+        codex_thread_id TEXT,
+        codex_thread_title TEXT,
+        codex_cwd TEXT,
+        codex_delivery_mode TEXT,
+        codex_bound_at REAL,
+        bound_at REAL NOT NULL,
+        last_used_at REAL NOT NULL
+      );
+      CREATE TABLE jobs (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        id TEXT NOT NULL UNIQUE,
+        conversation_id TEXT NOT NULL,
+        title TEXT,
+        prompt TEXT NOT NULL,
+        status TEXT NOT NULL,
+        result TEXT,
+        error TEXT,
+        timeout_sec INTEGER,
+        progress TEXT,
+        progress_percent INTEGER,
+        progress_at REAL,
+        progress_count INTEGER NOT NULL DEFAULT 0,
+        stop_reminded INTEGER NOT NULL DEFAULT 0,
+        created REAL NOT NULL,
+        updated REAL NOT NULL
+      );
+      CREATE TABLE notifications (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        id TEXT NOT NULL UNIQUE,
+        conversation_id TEXT NOT NULL,
+        codex_thread_id TEXT,
+        codex_thread_title TEXT,
+        title TEXT,
+        summary TEXT NOT NULL,
+        message TEXT,
+        evidence_paths TEXT,
+        related_task_id TEXT,
+        status TEXT NOT NULL,
+        transport_status TEXT NOT NULL,
+        delivery_mode TEXT NOT NULL,
+        codex_queue_id TEXT,
+        codex_client_id TEXT,
+        codex_queue_popped_at REAL,
+        codex_turn_id TEXT,
+        codex_turn_status TEXT,
+        wake_attempted INTEGER NOT NULL DEFAULT 0,
+        wake_succeeded INTEGER NOT NULL DEFAULT 0,
+        host_capability_note TEXT,
+        ack_note TEXT,
+        delivered_at REAL,
+        processed_at REAL,
+        created REAL NOT NULL,
+        updated REAL NOT NULL
+      );
+    `);
+  } finally {
+    seedDb.close();
+  }
+
+  const storeModuleUrl = pathToFileURL(resolve(dirname(fileURLToPath(import.meta.url)), '..', 'lib', 'store.mjs')).href;
+  const workerScript = join(dir, 'concurrent-migrator.mjs');
+  writeFileSync(
+    workerScript,
+    [
+      `import { bindConversationDirect, getStatus, sendTask } from ${JSON.stringify(storeModuleUrl)};`,
+      'const [dbPath, idx] = process.argv.slice(2);',
+      'const conv = `10000000-0000-4000-8000-${String(idx).padStart(12, "0")}`;',
+      'bindConversationDirect(dbPath, conv, { client: Number(idx) % 2 === 0 ? "claude-code" : "codex" });',
+      'await sendTask(dbPath, { conversation_id: conv, prompt: `Worker ${idx} task` });',
+      'const st = getStatus(dbPath, { limit: 20 });',
+      'process.stdout.write(JSON.stringify({ ok: true, total: st.authorized_conversations.length }) + "\\n");'
+    ].join('\n'),
+    'utf8'
+  );
+
+  const runOneWorker = idx => new Promise((resolveWorker, rejectWorker) => {
+    const child = spawn(process.execPath, [workerScript, v040DbPath, String(idx)], {
+      env: { ...process.env, ELECTRON_RUN_AS_NODE: '1', NODE_NO_WARNINGS: '1' },
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true
+    });
+    let out = '';
+    let err = '';
+    child.stdout.on('data', d => { out += d.toString('utf8'); });
+    child.stderr.on('data', d => { err += d.toString('utf8'); });
+    child.on('error', rejectWorker);
+    child.on('close', code => resolveWorker({ code, out, err }));
+  });
+
+  const workerResults = await Promise.all(Array.from({ length: 8 }, (_, i) => runOneWorker(i + 1)));
+  for (const [i, res] of workerResults.entries()) {
+    assert.equal(res.code, 0, `Worker ${i + 1} failed with schema migration error: ${res.err || res.out}`);
+    assert.equal(JSON.parse(res.out.trim()).ok, true);
+  }
+
+  const verifyDb = new DatabaseSync(v040DbPath, { readOnly: true });
+  try {
+    const uv = verifyDb.prepare('PRAGMA user_version').get();
+    assert.equal(Number(uv.user_version), CURRENT_SCHEMA_VERSION);
+    const askCols = new Set(verifyDb.prepare('PRAGMA table_info(codex_asks)').all().map(c => c.name));
+    assert.equal(askCols.has('timeout_sec'), true);
+    assert.equal(askCols.has('runner_pid'), true);
+  } finally {
+    verifyDb.close();
+  }
+
+  // 2. [LOW-1] truncatePreview uses sliceHeadWithoutSplittingSurrogate (never splits surrogate pairs at 160-char boundary)
+  const emojiBoundaryPrompt = 'x'.repeat(159) + '🚀' + ' tail';
+  const emojiTask = await sendTask(v040DbPath, {
+    conversation_id: '10000000-0000-4000-8000-000000000001',
+    prompt: emojiBoundaryPrompt
+  });
+  submitResult(v040DbPath, { task_id: emojiTask.task_id, result: 'y'.repeat(159) + '🔥' + ' result-tail' });
+  const previewStatus = getStatus(v040DbPath, {
+    limit: 5,
+    conversation_id: '10000000-0000-4000-8000-000000000001'
+  });
+  const recentEmoji = previewStatus.recent_tasks.find(t => t.task_id === emojiTask.task_id);
+  assert.ok(recentEmoji);
+  assert.equal(
+    /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?:^|[^\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(recentEmoji.prompt_preview),
+    false,
+    'prompt_preview must not contain a split surrogate'
+  );
+  assert.equal(
+    /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?:^|[^\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(recentEmoji.result_preview),
+    false,
+    'result_preview must not contain a split surrogate'
+  );
+  assert.equal(recentEmoji.prompt_preview, `${'x'.repeat(159)}…`);
 }));

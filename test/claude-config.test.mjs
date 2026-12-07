@@ -3,10 +3,13 @@ import { spawnSync } from 'node:child_process';
 import {
   chmodSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
+  statSync,
+  symlinkSync,
   writeFileSync
 } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
@@ -19,6 +22,7 @@ import {
   removeClaudeMcpServer,
   upsertClaudeMcpServer
 } from '../lib/claude-config.mjs';
+import { removeCodexMcpConfig, upsertCodexMcpConfig } from '../lib/codex-config.mjs';
 import { installBridgePlugin, uninstallBridgePlugin } from '../lib/installer.mjs';
 import { createBridgeMcpDispatcher } from '../lib/mcp.mjs';
 import {
@@ -413,4 +417,268 @@ test('claude-config installer, CLI flags, updater preservation, and client_kind 
   assert.equal(authOut.claude_pairing_prompt.includes('CODEX_THREAD_ID'), false);
   assert.equal(authOut.claude_pairing_prompt_en.includes('CODEX_THREAD_ID'), false);
   assert.match(buildClaudePairingPrompt({ conversation_id: CONV_CLAUDE, lang: 'en' }), /Claude Code/);
+}));
+
+test('audit regressions [MEDIUM-1, MEDIUM-2, MEDIUM-3, MEDIUM-6]: v0.4.0->v0.5.0-beta.1 hot-update Claude registration, relative-path uninstall + CWD restore, symlink preservation, and corrupt config uninstall resilience', () => withTempDir(async dir => {
+  const fakeRuntime = {
+    command: process.execPath,
+    env: { ELECTRON_RUN_AS_NODE: '1', NODE_NO_WARNINGS: '1', NODE_USE_ENV_PROXY: '0' },
+    isElectron: true,
+    version: process.versions.node
+  };
+
+  // 1. [MEDIUM-1] Hot-update from v0.4.0 receipt (no `options.skipClaude` key):
+  //    a) Existing valid ~/.claude.json -> auto-registers mcpServers.codex_bridge!
+  //    b) Corrupt ~/.claude.json -> hot-update still succeeds without overwriting corrupt file!
+  const baseBundle = collectReleaseBundle(SOURCE_DIR);
+  const targetVer = '0.5.0-beta.2';
+  const targetBundle = {
+    ...baseBundle,
+    version: targetVer,
+    files: baseBundle.files.map(f => {
+      if (f.path === 'package.json' || f.path === 'plugin.json') {
+        const obj = JSON.parse(Buffer.from(f.data, 'base64').toString('utf8'));
+        obj.version = targetVer;
+        const buf = Buffer.from(`${JSON.stringify(obj, null, 2)}\n`, 'utf8');
+        return { path: f.path, sha256: sha256Hex(buf), data: buf.toString('base64') };
+      }
+      return f;
+    })
+  };
+  const { bytes: bundleBytes, sha256: bundleSha, fileName: bundleFileName } = encodeReleaseBundle(targetBundle);
+  const mockFetcher = async url => {
+    if (url.includes('api.github.com')) {
+      return {
+        status: 200,
+        ok: true,
+        headers: {},
+        text: async () => JSON.stringify([
+          {
+            tag_name: `v${targetVer}`,
+            prerelease: true,
+            draft: false,
+            body: 'Hot update test',
+            assets: [{ name: bundleFileName }, { name: `${bundleFileName}.sha256` }]
+          }
+        ])
+      };
+    }
+    if (url.endsWith('.sha256')) {
+      return { status: 200, ok: true, headers: {}, bytes: Buffer.from(`${bundleSha}  ${bundleFileName}\n`, 'utf8') };
+    }
+    return { status: 200, ok: true, headers: {}, bytes: bundleBytes };
+  };
+
+  const v040ValidHome = join(dir, 'v040-valid-claude');
+  mkdirSync(join(v040ValidHome, '.codex'), { recursive: true });
+  const v040Install = await installBridgePlugin({
+    sourceDir: SOURCE_DIR,
+    home: v040ValidHome,
+    codexHome: join(v040ValidHome, '.codex'),
+    skipClaude: true,
+    runtimeOverride: fakeRuntime,
+    env: { PATH: '', Path: '' }
+  });
+  // Rewrite receipt to match v0.4.0 format (no skipClaude field) and seed existing valid ~/.claude.json without codex_bridge
+  const v040ReceiptPath = join(v040Install.installDir, '.agy-install.json');
+  const v040ReceiptObj = JSON.parse(readFileSync(v040ReceiptPath, 'utf8'));
+  delete v040ReceiptObj.options.skipClaude;
+  delete v040ReceiptObj.options.claudeConfigPath;
+  v040ReceiptObj.version = '0.4.0';
+  writeFileSync(v040ReceiptPath, JSON.stringify(v040ReceiptObj, null, 2), 'utf8');
+  writeFileSync(
+    join(v040ValidHome, '.claude.json'),
+    JSON.stringify({ numStartups: 7, mcpServers: { other: { command: 'npx', args: ['other'] } } }, null, 2),
+    'utf8'
+  );
+
+  const v040Mgr = createPluginUpdateManager({
+    dataDir: dirname(v040Install.dbPath),
+    home: v040ValidHome,
+    codexHome: join(v040ValidHome, '.codex'),
+    getCurrentVersion: () => '0.4.0',
+    getSettings: () => ({ ...getBridgeSettings(v040Install.dbPath), update_channel: 'beta' }),
+    fetcher: mockFetcher,
+    env: { PATH: '', Path: '' }
+  });
+  await v040Mgr.installUpdate({ expectedVersion: targetVer });
+  const afterV040Claude = JSON.parse(readFileSync(join(v040ValidHome, '.claude.json'), 'utf8'));
+  assert.equal(afterV040Claude.numStartups, 7);
+  assert.equal(afterV040Claude.mcpServers.other.command, 'npx');
+  assert.ok(afterV040Claude.mcpServers.codex_bridge, 'v0.4.0 -> v0.5.0-beta hot-update must auto-register existing valid ~/.claude.json');
+
+  // Repeat with corrupt ~/.claude.json on v0.4.0 receipt -> hot-update must NOT brick and must NOT overwrite corrupt JSON!
+  const v040CorruptHome = join(dir, 'v040-corrupt-claude');
+  mkdirSync(join(v040CorruptHome, '.codex'), { recursive: true });
+  const v040CorruptInst = await installBridgePlugin({
+    sourceDir: SOURCE_DIR,
+    home: v040CorruptHome,
+    codexHome: join(v040CorruptHome, '.codex'),
+    skipClaude: true,
+    runtimeOverride: fakeRuntime,
+    env: { PATH: '', Path: '' }
+  });
+  const corruptRecPath = join(v040CorruptInst.installDir, '.agy-install.json');
+  const corruptRecObj = JSON.parse(readFileSync(corruptRecPath, 'utf8'));
+  delete corruptRecObj.options.skipClaude;
+  corruptRecObj.version = '0.4.0';
+  writeFileSync(corruptRecPath, JSON.stringify(corruptRecObj, null, 2), 'utf8');
+  const rawCorruptClaude = '{ "broken": true, trailing }';
+  writeFileSync(join(v040CorruptHome, '.claude.json'), rawCorruptClaude, 'utf8');
+
+  const v040CorruptMgr = createPluginUpdateManager({
+    dataDir: dirname(v040CorruptInst.dbPath),
+    home: v040CorruptHome,
+    codexHome: join(v040CorruptHome, '.codex'),
+    getCurrentVersion: () => '0.4.0',
+    getSettings: () => ({ ...getBridgeSettings(v040CorruptInst.dbPath), update_channel: 'beta' }),
+    fetcher: mockFetcher,
+    env: { PATH: '', Path: '' }
+  });
+  const corruptUpdateRes = await v040CorruptMgr.installUpdate({ expectedVersion: targetVer });
+  assert.equal(corruptUpdateRes.installed, true);
+  assert.equal(readFileSync(join(v040CorruptHome, '.claude.json'), 'utf8'), rawCorruptClaude);
+
+  // 2. [MEDIUM-2] Relative --home / --codex-home / --claude-config resolution before chdir & install.ps1 CWD restoration!
+  const callerWorkDir = join(dir, 'caller-work-cwd');
+  mkdirSync(callerWorkDir, { recursive: true });
+  const absRelHome = join(callerWorkDir, 'rel-home');
+  const absRelCodex = join(callerWorkDir, 'rel-codex');
+  const absRelClaude = join(callerWorkDir, 'rel-claude.json');
+
+  await installBridgePlugin({
+    sourceDir: SOURCE_DIR,
+    home: absRelHome,
+    codexHome: absRelCodex,
+    claudeConfigPath: absRelClaude,
+    claude: true,
+    runtimeOverride: fakeRuntime,
+    env: { PATH: '', Path: '' }
+  });
+  assert.equal(inspectClaudeMcpConfig(absRelClaude).hasServer, true);
+
+  if (process.platform === 'win32') {
+    const psRelRun = spawnSync(
+      'powershell.exe',
+      [
+        '-NoProfile',
+        '-ExecutionPolicy', 'Bypass',
+        '-Command',
+        [
+          `Set-Location -LiteralPath '${callerWorkDir.replaceAll("'", "''")}'`,
+          `& '${join(SOURCE_DIR, 'uninstall.ps1').replaceAll("'", "''")}' --home ./rel-home --codex-home ./rel-codex --claude-config ./rel-claude.json --json | Out-Null`,
+          'if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }',
+          'Write-Output ((Get-Location).ProviderPath)'
+        ].join('; ')
+      ],
+      { env: process.env, encoding: 'utf8', windowsHide: true }
+    );
+    assert.equal(psRelRun.status, 0, psRelRun.stderr || psRelRun.stdout);
+    const restoredCwd = psRelRun.stdout.trim().split(/\r?\n/).pop().trim();
+    assert.equal(restoredCwd.toLowerCase(), callerWorkDir.toLowerCase(), 'install.ps1 Uninstall must restore original caller CWD');
+  } else {
+    const shRelRun = spawnSync(
+      'sh',
+      [
+        join(SOURCE_DIR, 'uninstall.sh'),
+        '--home', './rel-home',
+        '--codex-home', './rel-codex',
+        '--claude-config', './rel-claude.json',
+        '--json'
+      ],
+      { cwd: callerWorkDir, env: process.env, encoding: 'utf8' }
+    );
+    assert.equal(shRelRun.status, 0, shRelRun.stderr || shRelRun.stdout);
+  }
+  assert.equal(existsSync(join(absRelHome, '.gemini', 'config', 'plugins', 'agy-codex-bridge')), false);
+  assert.equal(inspectClaudeMcpConfig(absRelClaude).hasServer, false);
+
+  // 3. [MEDIUM-3] Symlink target preservation in atomicWriteText (claude-config & codex-config) + dangling symlink rejection
+  const dotfileStore = join(dir, 'dotfiles-repo');
+  const linkHolder = join(dir, 'symlink-home');
+  mkdirSync(dotfileStore, { recursive: true });
+  mkdirSync(linkHolder, { recursive: true });
+  const realClaudeDotfile = join(dotfileStore, 'claude.json');
+  const realCodexDotfile = join(dotfileStore, 'config.toml');
+  writeFileSync(realClaudeDotfile, JSON.stringify({ theme: 'dark' }, null, 2), { encoding: 'utf8', mode: 0o644 });
+  writeFileSync(realCodexDotfile, 'model = "gpt-5.4"\n', { encoding: 'utf8', mode: 0o644 });
+  if (process.platform !== 'win32') {
+    chmodSync(realClaudeDotfile, 0o644);
+    chmodSync(realCodexDotfile, 0o644);
+  }
+
+  const symlinkClaude = join(linkHolder, '.claude.json');
+  const symlinkCodex = join(linkHolder, 'config.toml');
+  const danglingLink = join(linkHolder, 'dangling-claude.json');
+  let canCreateFileSymlink = false;
+  try {
+    symlinkSync(realClaudeDotfile, symlinkClaude, 'file');
+    symlinkSync(realCodexDotfile, symlinkCodex, 'file');
+    symlinkSync(join(dotfileStore, 'missing-target.json'), danglingLink, 'file');
+    canCreateFileSymlink = true;
+  } catch (err) {
+    if (process.platform !== 'win32' || err?.code !== 'EPERM') throw err;
+  }
+
+  if (canCreateFileSymlink) {
+    upsertClaudeMcpServer(symlinkClaude, {
+      command: 'node',
+      args: ['/opt/agy-codex-bridge/scripts/bridge.mjs', 'mcp', 'codex']
+    });
+    upsertCodexMcpConfig(symlinkCodex, {
+      command: 'node',
+      args: ['/opt/agy-codex-bridge/scripts/bridge.mjs', 'mcp', 'codex']
+    });
+    assert.equal(lstatSync(symlinkClaude).isSymbolicLink(), true, '~/.claude.json symlink must remain a symlink after upsert');
+    assert.equal(lstatSync(symlinkCodex).isSymbolicLink(), true, 'config.toml symlink must remain a symlink after upsert');
+    assert.equal(JSON.parse(readFileSync(realClaudeDotfile, 'utf8')).theme, 'dark');
+    assert.ok(JSON.parse(readFileSync(realClaudeDotfile, 'utf8')).mcpServers.codex_bridge);
+    assert.match(readFileSync(realCodexDotfile, 'utf8'), /\[mcp_servers\.codex_bridge\]/);
+    if (process.platform !== 'win32') {
+      assert.equal(statSync(realClaudeDotfile).mode & 0o777, 0o644);
+      assert.equal(statSync(realCodexDotfile).mode & 0o777, 0o644);
+    }
+
+    removeClaudeMcpServer(symlinkClaude);
+    removeCodexMcpConfig(symlinkCodex);
+    assert.equal(lstatSync(symlinkClaude).isSymbolicLink(), true, '~/.claude.json symlink must remain a symlink after remove');
+    assert.equal(lstatSync(symlinkCodex).isSymbolicLink(), true, 'config.toml symlink must remain a symlink after remove');
+
+    assert.throws(
+      () => upsertClaudeMcpServer(danglingLink, { command: 'node', args: ['bridge.mjs'] }),
+      /dangling/i
+    );
+    assert.equal(lstatSync(danglingLink).isSymbolicLink(), true, 'Dangling symlink must never be replaced');
+  }
+
+  // 4. [MEDIUM-6] uninstallBridgePlugin resilience when BOTH ~/.claude.json and ~/.codex/config.toml are corrupt!
+  const corruptUninstallHome = join(dir, 'corrupt-uninstall-home');
+  mkdirSync(join(corruptUninstallHome, '.codex'), { recursive: true });
+  const cuInst = await installBridgePlugin({
+    sourceDir: SOURCE_DIR,
+    home: corruptUninstallHome,
+    codexHome: join(corruptUninstallHome, '.codex'),
+    claude: true,
+    runtimeOverride: fakeRuntime,
+    env: { PATH: '', Path: '' }
+  });
+  const corruptClaudeRaw = '{\n  "mcpServers": { broken\n';
+  const corruptTomlRaw = '[mcp_servers.codex_bridge\ncommand = "unterminated\n';
+  writeFileSync(join(corruptUninstallHome, '.claude.json'), corruptClaudeRaw, 'utf8');
+  writeFileSync(join(corruptUninstallHome, '.codex', 'config.toml'), corruptTomlRaw, 'utf8');
+
+  const cuRes = await uninstallBridgePlugin({
+    home: corruptUninstallHome,
+    codexHome: join(corruptUninstallHome, '.codex')
+  });
+  assert.equal(cuRes.claude.removed, false);
+  assert.equal(cuRes.claude.reason, 'invalid-config');
+  assert.ok(cuRes.claude.warning);
+  assert.equal(cuRes.codex.removed, false);
+  assert.equal(cuRes.codex.reason, 'invalid-config');
+  assert.ok(cuRes.codex.warning);
+  assert.equal(readFileSync(join(corruptUninstallHome, '.claude.json'), 'utf8'), corruptClaudeRaw);
+  assert.equal(readFileSync(join(corruptUninstallHome, '.codex', 'config.toml'), 'utf8'), corruptTomlRaw);
+  assert.equal(existsSync(cuInst.installDir), false, 'installDir must still be removed even when user configs are corrupt');
+  assert.equal(existsSync(dirname(cuInst.dbPath)), false, 'dataDir must still be removed even when user configs are corrupt');
 }));

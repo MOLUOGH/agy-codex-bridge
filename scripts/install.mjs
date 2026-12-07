@@ -84,8 +84,11 @@ async function main() {
   }
   process.stdout.write('\n快速上手（3 步一对一连通）：\n');
   process.stdout.write('  1. 在目标 Antigravity 对话右上角点击「+ -> Codex Bridge」打开右侧栏（或打开左侧栏 Codex Bridge 全局控制台）；\n');
-  process.stdout.write('  2. 点击蓝色主按钮「复制指令发给 Codex」（自动开启本会话收信白名单并复制一对一配对指令）；\n');
-  process.stdout.write('  3. 首次安装插件后，请在 Codex 中新建一条对话（或重开 Codex）以加载刚写入 config.toml 的 codex_bridge 工具，粘贴发送指令即可连通！\n');
+  process.stdout.write('  2. 点击蓝色主按钮「复制指令 · Codex」（或「Claude」）（自动开启本会话收信白名单并复制一对一配对指令）；\n');
+  const claudeStepNote = result.claude?.updated
+    ? '（Claude Code 用户请重启或新开会话以加载刚写入 ~/.claude.json 的 codex_bridge 工具）'
+    : '';
+  process.stdout.write(`  3. 首次安装插件后，请在 Codex 中新建一条对话（或重开 Codex）以加载刚写入 config.toml 的 codex_bridge 工具${claudeStepNote}，粘贴发送指令即可连通！\n`);
   process.stdout.write('\n提示：安装过程未关闭当前 Antigravity 客户端；如右侧「+」菜单暂未显示 Codex Bridge 面板，可在当前对话结束后重新打开客户端。\n');
 }
 

@@ -1,9 +1,12 @@
 import { tmpdir } from 'node:os';
+import { resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { uninstallBridgePlugin } from '../lib/installer.mjs';
 
 async function main() {
-  try { process.chdir(tmpdir()); } catch {}
+  const origCwd = (typeof process.env.AGY_ORIG_CWD === 'string' && process.env.AGY_ORIG_CWD.trim())
+    ? resolve(process.env.AGY_ORIG_CWD.trim())
+    : process.cwd();
 
   const { values } = parseArgs({
     args: process.argv.slice(2),
@@ -21,6 +24,17 @@ async function main() {
     strict: false
   });
 
+  const resolveUserOptPath = rawVal => (
+    typeof rawVal === 'string' && rawVal.trim()
+      ? resolve(origCwd, rawVal.trim())
+      : undefined
+  );
+  const resolvedHome = resolveUserOptPath(values.home);
+  const resolvedCodexHome = resolveUserOptPath(values['codex-home']);
+  const resolvedClaudeConfig = resolveUserOptPath(values['claude-config']);
+
+  try { process.chdir(tmpdir()); } catch {}
+
   const forceClaude = Boolean(values.claude || values['with-claude']);
   const skipClaude = Boolean(values['skip-claude']);
   if (forceClaude && skipClaude) {
@@ -28,9 +42,9 @@ async function main() {
   }
 
   const result = await uninstallBridgePlugin({
-    ...(typeof values.home === 'string' ? { home: values.home } : {}),
-    ...(typeof values['codex-home'] === 'string' ? { codexHome: values['codex-home'] } : {}),
-    ...(typeof values['claude-config'] === 'string' ? { claudeConfigPath: values['claude-config'] } : {}),
+    ...(resolvedHome !== undefined ? { home: resolvedHome } : {}),
+    ...(resolvedCodexHome !== undefined ? { codexHome: resolvedCodexHome } : {}),
+    ...(resolvedClaudeConfig !== undefined ? { claudeConfigPath: resolvedClaudeConfig } : {}),
     ...(forceClaude ? { claude: true } : {}),
     purge: !values['keep-settings'],
     skipCodex: Boolean(values['skip-codex']),
@@ -49,9 +63,13 @@ async function main() {
   );
   if (result.codex?.removed) {
     process.stdout.write('- 已从 Codex config.toml 移除 [mcp_servers.codex_bridge]。\n');
+  } else if (result.codex?.warning) {
+    process.stdout.write(`- 注意：Codex 配置格式异常，已原样保留未改动 (${result.codex.configPath})\n`);
   }
   if (result.claude?.removed) {
     process.stdout.write(`- 已从 Claude Code 配置移除 mcpServers.codex_bridge: ${result.claude.configPath}\n`);
+  } else if (result.claude?.warning) {
+    process.stdout.write(`- 注意：Claude Code 配置格式异常，已原样保留未改动 (${result.claude.configPath})\n`);
   }
   if (Array.isArray(result.lockedPaths) && result.lockedPaths.length > 0) {
     process.stdout.write(

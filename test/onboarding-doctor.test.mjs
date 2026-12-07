@@ -23,7 +23,9 @@ import { fileURLToPath } from 'node:url';
 import {
   formatDoctorReportText,
   parseCodexMcpSectionDetails,
+  runAsyncProbe,
   runBridgeDoctor,
+  runBridgeDoctorAsync,
   runConnectivityPing
 } from '../lib/doctor.mjs';
 import { installBridgePlugin, refreshAntigravityMcpServer, uninstallBridgePlugin } from '../lib/installer.mjs';
@@ -705,6 +707,61 @@ test('release pipeline: deterministic .bundle.gz + .zip + SHA256SUMS.txt, real O
   );
   assert.equal(manualOverwrite.status, 1);
   assert.match(manualOverwrite.stderr, /refusing to overwrite published release assets/);
+
+  // [LOW-3] Verify release.yml computes prior non-prerelease prev_stable_tag for stable releases and omits it for prereleases
+  assert.match(workflowYml, /previous_tag_name="\$PREV_STABLE_TAG"/);
+  assert.match(workflowYml, /--notes-start-tag "\$PREV_STABLE_TAG"/);
+
+  const mixedReleasesPages = [[
+    { id: 304, tag_name: 'v0.5.0-beta.2', draft: false, prerelease: true, assets: [] },
+    { id: 303, tag_name: 'v0.5.0-beta.1', draft: false, prerelease: true, assets: [] },
+    { id: 302, tag_name: 'v0.4.9', draft: true, prerelease: false, assets: [] },
+    { id: 301, tag_name: 'v0.4.0', draft: false, prerelease: false, assets: [] },
+    { id: 300, tag_name: 'v0.3.9', draft: false, prerelease: false, assets: [] }
+  ]];
+  const ghOutStable = join(workCwd, 'gh-out-stable.txt');
+  writeFileSync(ghOutStable, '', 'utf8');
+  const stablePrevCheck = spawnSync(
+    process.execPath,
+    ['--input-type=module', '-e', inlineCheckScript],
+    {
+      cwd: workCwd,
+      input: JSON.stringify(mixedReleasesPages),
+      encoding: 'utf8',
+      windowsHide: true,
+      env: {
+        ...cliEnv,
+        RELEASE_TAG: 'v0.5.0',
+        EVENT_NAME: 'push',
+        FULL_REF: 'refs/tags/v0.5.0',
+        GITHUB_OUTPUT: ghOutStable
+      }
+    }
+  );
+  assert.equal(stablePrevCheck.status, 0, stablePrevCheck.stderr);
+  assert.match(readFileSync(ghOutStable, 'utf8'), /prev_stable_tag=v0\.4\.0\b/);
+
+  const ghOutBeta = join(workCwd, 'gh-out-beta.txt');
+  writeFileSync(ghOutBeta, '', 'utf8');
+  const betaPrevCheck = spawnSync(
+    process.execPath,
+    ['--input-type=module', '-e', inlineCheckScript],
+    {
+      cwd: workCwd,
+      input: JSON.stringify(mixedReleasesPages),
+      encoding: 'utf8',
+      windowsHide: true,
+      env: {
+        ...cliEnv,
+        RELEASE_TAG: 'v0.5.0-beta.3',
+        EVENT_NAME: 'push',
+        FULL_REF: 'refs/tags/v0.5.0-beta.3',
+        GITHUB_OUTPUT: ghOutBeta
+      }
+    }
+  );
+  assert.equal(betaPrevCheck.status, 0, betaPrevCheck.stderr);
+  assert.match(readFileSync(ghOutBeta, 'utf8'), /^prev_stable_tag=$/m);
 }));
 
 test('doctor TOML edge cases & Windows non-ASCII custom-drive discovery + hook wrapper + --doctor launcher', () => withTempDir(async dir => {
@@ -1237,5 +1294,327 @@ test('doctor Connectivity Ping (runConnectivityPing & bridge.mjs ping): <3s read
     });
     assert.equal(realWinCjkPing.hops[2].status, 'pass', JSON.stringify(realWinCjkPing.hops[2]));
     assert.match(realWinCjkPing.hops[2].summary, /0\.175\.0-cjk|codex/i);
+  }
+}));
+
+test('doctor & installer audit regressions [HIGH-2, HIGH-3, MEDIUM-8, LOW-3, LOW-4, C4]: runAsyncProbe child-tree kill, cmd.exe %VAR%/& safety across paths/doctor/install.ps1, runBridgeDoctorAsync Claude check matrix, and copy polish', () => withTempDir(async dir => {
+  // 1. [HIGH-2] runAsyncProbe timeout kills grandchild of .cmd / .sh wrapper!
+  const probeTreeDir = join(dir, 'probe-tree');
+  mkdirSync(probeTreeDir, { recursive: true });
+  const pidFile = join(probeTreeDir, 'probe-grandchild.pid');
+  const gcScript = join(probeTreeDir, 'gc.mjs');
+  writeFileSync(
+    gcScript,
+    [
+      "import { writeFileSync } from 'node:fs';",
+      'writeFileSync(process.env.AGY_PROBE_GC_PID, String(process.pid), "utf8");',
+      'setInterval(() => {}, 1000);'
+    ].join('\n'),
+    'utf8'
+  );
+  let wrapperCmd;
+  if (process.platform === 'win32') {
+    wrapperCmd = join(probeTreeDir, 'slow-probe.cmd');
+    writeFileSync(
+      wrapperCmd,
+      [
+        '@echo off',
+        'set "ELECTRON_RUN_AS_NODE=1"',
+        '"%AGY_TEST_NODE_BIN%" "%~dp0gc.mjs"',
+        ''
+      ].join('\r\n'),
+      'ascii'
+    );
+  } else {
+    wrapperCmd = join(probeTreeDir, 'slow-probe.sh');
+    writeFileSync(
+      wrapperCmd,
+      [
+        '#!/bin/sh',
+        'export ELECTRON_RUN_AS_NODE=1',
+        '"$AGY_TEST_NODE_BIN" "$(dirname "$0")/gc.mjs" &',
+        'wait',
+        ''
+      ].join('\n'),
+      'utf8'
+    );
+    chmodSync(wrapperCmd, 0o755);
+  }
+
+  const probeRes = await runAsyncProbe(wrapperCmd, ['--version'], {
+    timeoutMs: 400,
+    env: {
+      ...process.env,
+      AGY_TEST_NODE_BIN: process.execPath,
+      AGY_PROBE_GC_PID: pidFile
+    }
+  });
+  assert.ok(probeRes.error);
+  assert.equal(existsSync(pidFile), true, 'Wrapper must have spawned grandchild before timeout');
+  const gcPid = Number(readFileSync(pidFile, 'utf8').trim());
+  let gcAlive = true;
+  for (let i = 0; i < 10; i++) {
+    try {
+      process.kill(gcPid, 0);
+      await new Promise(r => setTimeout(r, 40));
+    } catch {
+      gcAlive = false;
+      break;
+    }
+  }
+  assert.equal(gcAlive, false, `runAsyncProbe leaked grandchild PID ${gcPid}!`);
+
+  // 2. [HIGH-3] Windows .cmd execution with %USERNAME%, &, (), !, spaces, and CJK in runAsyncProbe, paths.mjs, and install.ps1!
+  if (process.platform === 'win32') {
+    const trickyBinDir = join(dir, 'bin & (1) %USERNAME% 中文');
+    mkdirSync(trickyBinDir, { recursive: true });
+    const echoScript = join(trickyBinDir, 'echo-arg.mjs');
+    writeFileSync(echoScript, 'process.stdout.write(JSON.stringify(process.argv.slice(2)) + "\\n");\n', 'utf8');
+    const echoCmd = join(trickyBinDir, 'echo-probe.cmd');
+    writeFileSync(
+      echoCmd,
+      [
+        '@echo off',
+        'set "ELECTRON_RUN_AS_NODE=1"',
+        '"%AGY_TEST_NODE_BIN%" "%~dp0echo-arg.mjs" %*',
+        ''
+      ].join('\r\n'),
+      'ascii'
+    );
+    const argWithVars = 'C:\\Dir & (2)\\%USERNAME%\\!BANG!\\中文\\';
+    const batchProbe = await runAsyncProbe(echoCmd, [argWithVars], {
+      timeoutMs: 5000,
+      env: {
+        ...process.env,
+        USERNAME: 'LEAKED_USER_SECRET',
+        AGY_TEST_NODE_BIN: process.execPath
+      }
+    });
+    assert.equal(batchProbe.status, 0, batchProbe.stderr);
+    const echoedArgs = JSON.parse(batchProbe.stdout.trim());
+    assert.equal(echoedArgs[0], argWithVars, 'cmd.exe must not expand %USERNAME% or strip trailing backslash');
+
+    // Verify paths.mjs probeNodeCandidate via agy-node.cmd in a path containing & (1) %USERNAME% 中文
+    const trickyRoam = join(dir, 'roam & (1) %USERNAME% 中文');
+    const agyBinDir = join(trickyRoam, 'Antigravity', 'bin');
+    mkdirSync(agyBinDir, { recursive: true });
+    writeFileSync(
+      join(agyBinDir, 'agy-node.cmd'),
+      [
+        '@echo off',
+        'set "ELECTRON_RUN_AS_NODE=1"',
+        `"${process.execPath}" %*`,
+        ''
+      ].join('\r\n'),
+      'utf8'
+    );
+    const extRt = resolveExternalNodeRuntime({
+      platform: 'win32',
+      home: join(dir, 'no-default-agy'),
+      env: {
+        ...process.env,
+        PATH: '',
+        Path: '',
+        ProgramFiles: join(dir, 'no-pf'),
+        LOCALAPPDATA: join(dir, 'no-local'),
+        APPDATA: trickyRoam,
+        USERNAME: 'LEAKED_USER_SECRET'
+      },
+      execPath: '',
+      versions: { node: '20.0.0' },
+      spawnSyncFn: (cmd, args, opts) => {
+        if (/powershell\.exe|reg\.exe|where\.exe/i.test(cmd)) {
+          return { status: 1, stdout: '', stderr: '' };
+        }
+        return spawnSync(cmd, args, opts);
+      }
+    });
+    assert.ok(extRt?.version);
+
+    // Verify install.ps1 with a .cmd node candidate on PATH in `trickyBinDir` and `--home` containing `%USERNAME% & (1) 中文`!
+    const nodeCmdShim = join(trickyBinDir, 'node.cmd');
+    writeFileSync(
+      nodeCmdShim,
+      [
+        '@echo off',
+        'set "ELECTRON_RUN_AS_NODE=1"',
+        `"${process.execPath}" %*`,
+        ''
+      ].join('\r\n'),
+      'utf8'
+    );
+    const literalHomeArg = join(dir, 'home & (1) %USERNAME% 中文');
+    mkdirSync(join(literalHomeArg, '.codex'), { recursive: true });
+    const sysRoot = process.env.SystemRoot || 'C:\\Windows';
+    const psBatchInstall = spawnSync(
+      'powershell.exe',
+      [
+        '-NoProfile',
+        '-ExecutionPolicy', 'Bypass',
+        '-File', join(SOURCE_DIR, 'install.ps1'),
+        '--home', literalHomeArg,
+        '--codex-home', join(literalHomeArg, '.codex'),
+        '--skip-claude',
+        '--json'
+      ],
+      {
+        encoding: 'utf8',
+        windowsHide: true,
+        timeout: 25000,
+        env: {
+          ...process.env,
+          USERNAME: 'SHOULD_NOT_EXPAND_IN_CMD',
+          LOCALAPPDATA: join(dir, 'empty-la'),
+          APPDATA: join(dir, 'empty-ra'),
+          ANTIGRAVITY_AGENTAPI_EXE: '',
+          PATH: `${trickyBinDir};${sysRoot}\\System32;${sysRoot};${sysRoot}\\System32\\WindowsPowerShell\\v1.0`
+        }
+      }
+    );
+    assert.equal(psBatchInstall.status, 0, psBatchInstall.stderr || psBatchInstall.stdout);
+    const psBatchJson = JSON.parse(psBatchInstall.stdout.trim());
+    assert.ok(psBatchJson.installDir.includes('%USERNAME%'), `Expected literal %USERNAME% in installDir, got ${psBatchJson.installDir}`);
+    assert.equal(psBatchJson.installDir.includes('SHOULD_NOT_EXPAND_IN_CMD'), false);
+  }
+
+  // 3. [MEDIUM-8 & LOW-4] runBridgeDoctor / runBridgeDoctorAsync Claude Code check matrix + non-blocking async execution
+  const docHome = join(dir, 'doc-matrix-home');
+  const docCodexHome = join(docHome, '.codex');
+  mkdirSync(docCodexHome, { recursive: true });
+  const mockApi = join(dir, process.platform === 'win32' ? 'mock-api.exe' : 'mock-api');
+  const mockCdx = join(dir, process.platform === 'win32' ? 'mock-cdx.exe' : 'mock-cdx');
+  writeFileSync(mockApi, '#!/bin/sh\nexit 0\n', 'utf8');
+  writeFileSync(mockCdx, '#!/bin/sh\nexit 0\n', 'utf8');
+  if (process.platform !== 'win32') {
+    chmodSync(mockApi, 0o755);
+    chmodSync(mockCdx, 0o755);
+  }
+
+  const docInst = await installBridgePlugin({
+    sourceDir: SOURCE_DIR,
+    home: docHome,
+    codexHome: docCodexHome,
+    skipClaude: true,
+    env: { PATH: '', Path: '' }
+  });
+  recordSidecarHeartbeat(docInst.dbPath);
+
+  // a) Codex-only host (no ~/.claude, no ~/.claude.json, no claude CLI) -> 6 checks, 0 warn, 0 fail!
+  let asyncTicks = 0;
+  const tickHandle = setInterval(() => { asyncTicks++; }, 10);
+  let codexOnlyAsync;
+  try {
+    codexOnlyAsync = await runBridgeDoctorAsync({
+      home: docHome,
+      codexHome: docCodexHome,
+      dbPath: docInst.dbPath,
+      agentapi: mockApi,
+      codexCli: mockCdx,
+      claudeCli: null,
+      env: { PATH: '', Path: '' }
+    });
+  } finally {
+    clearInterval(tickHandle);
+  }
+  assert.equal(codexOnlyAsync.overall, 'pass');
+  assert.deepEqual(codexOnlyAsync.summary, { pass: 6, warn: 0, fail: 0, total: 6 });
+  assert.equal(codexOnlyAsync.checks.some(c => c.id === 'claude_code'), false);
+
+  // b) ~/.claude dir present + --skip-claude receipt -> claude_code check surfaces as 'pass'
+  mkdirSync(join(docHome, '.claude'), { recursive: true });
+  const optedOutDoc = await runBridgeDoctorAsync({
+    home: docHome,
+    codexHome: docCodexHome,
+    dbPath: docInst.dbPath,
+    agentapi: mockApi,
+    codexCli: mockCdx,
+    claudeCli: null,
+    env: { PATH: '', Path: '' }
+  });
+  assert.equal(optedOutDoc.checks.find(c => c.id === 'claude_code')?.status, 'pass');
+
+  // c) Clear skipClaude in receipt while ~/.claude exists without mcpServers.codex_bridge -> surfaces as 'warn'
+  const recPath = join(docInst.installDir, '.agy-install.json');
+  const recData = JSON.parse(readFileSync(recPath, 'utf8'));
+  recData.options.skipClaude = false;
+  writeFileSync(recPath, JSON.stringify(recData, null, 2), 'utf8');
+  const unconfiguredClaudeDoc = runBridgeDoctor({
+    home: docHome,
+    codexHome: docCodexHome,
+    dbPath: docInst.dbPath,
+    agentapi: mockApi,
+    codexCli: mockCdx,
+    claudeCli: null,
+    env: { PATH: '', Path: '' }
+  });
+  assert.equal(unconfiguredClaudeDoc.checks.find(c => c.id === 'claude_code')?.status, 'warn');
+
+  // d) Configure Claude Code via scripts/install.mjs --claude (also verifying [C4] post-install copy!) -> surfaces as 'pass'
+  const cliClaudeInstall = spawnSync(
+    process.execPath,
+    [
+      join(SOURCE_DIR, 'scripts', 'install.mjs'),
+      '--home', docHome,
+      '--codex-home', docCodexHome,
+      '--claude'
+    ],
+    {
+      env: { ...process.env, ELECTRON_RUN_AS_NODE: '1', PATH: '', Path: '' },
+      encoding: 'utf8',
+      windowsHide: true
+    }
+  );
+  assert.equal(cliClaudeInstall.status, 0, cliClaudeInstall.stderr);
+  assert.match(cliClaudeInstall.stdout, /「复制指令 · Codex」（或「Claude」）/);
+  assert.match(cliClaudeInstall.stdout, /~\/\.claude\.json/);
+
+  recordSidecarHeartbeat(docInst.dbPath);
+  const configuredClaudeDoc = await runBridgeDoctorAsync({
+    home: docHome,
+    codexHome: docCodexHome,
+    dbPath: docInst.dbPath,
+    agentapi: mockApi,
+    codexCli: mockCdx,
+    claudeCli: null,
+    env: { PATH: '', Path: '' }
+  });
+  assert.equal(configuredClaudeDoc.checks.find(c => c.id === 'claude_code')?.status, 'pass');
+  assert.deepEqual(configuredClaudeDoc.summary, { pass: 7, warn: 0, fail: 0, total: 7 });
+
+  // e) Corrupt ~/.claude.json -> surfaces as 'fail' (ok: false) in both runBridgeDoctor and runBridgeDoctorAsync
+  writeFileSync(join(docHome, '.claude.json'), '{ corrupt json', 'utf8');
+  const corruptSyncDoc = runBridgeDoctor({
+    home: docHome,
+    codexHome: docCodexHome,
+    dbPath: docInst.dbPath,
+    agentapi: mockApi,
+    codexCli: mockCdx,
+    claudeCli: null,
+    env: { PATH: '', Path: '' }
+  });
+  const corruptAsyncDoc = await runBridgeDoctorAsync({
+    home: docHome,
+    codexHome: docCodexHome,
+    dbPath: docInst.dbPath,
+    agentapi: mockApi,
+    codexCli: mockCdx,
+    claudeCli: null,
+    env: { PATH: '', Path: '' }
+  });
+  assert.equal(corruptSyncDoc.ok, false);
+  assert.equal(corruptSyncDoc.checks.find(c => c.id === 'claude_code')?.status, 'fail');
+  assert.equal(corruptAsyncDoc.ok, false);
+  assert.equal(corruptAsyncDoc.checks.find(c => c.id === 'claude_code')?.status, 'fail');
+
+  // 4. [C4] Verify CHANGELOG.md English bullets & docs/INSTALL_AGENT.md uninstall flags mention --claude / --skip-claude / --claude-config
+  const changelogRaw = readFileSync(join(SOURCE_DIR, 'CHANGELOG.md'), 'utf8');
+  const enSplit = changelogRaw.split('### English')[1] || '';
+  for (const flag of ['--claude', '--skip-claude', '--claude-config']) {
+    assert.ok(enSplit.includes(flag), `Expected CHANGELOG.md English section to mention ${flag}`);
+  }
+  const installAgentDoc = readFileSync(join(SOURCE_DIR, 'docs', 'INSTALL_AGENT.md'), 'utf8');
+  const uninstallSection = installAgentDoc.split('## 卸载')[1] || '';
+  for (const flag of ['--claude', '--skip-claude', '--claude-config']) {
+    assert.ok(uninstallSection.includes(flag), `Expected docs/INSTALL_AGENT.md uninstall section to mention ${flag}`);
   }
 }));

@@ -16,6 +16,7 @@ import {
   finalizeTaskDelivery,
   getBridgeSettings,
   getNotifications,
+  getStatus,
   initializeStore,
   notifyCodex,
   recordSidecarHeartbeat,
@@ -2054,7 +2055,7 @@ test('sidecar-ui v0.5.0: bilingual auto/zh-CN/en switching, POST /api/ping 4-hop
     });
     await enSidebar.flush();
 
-    assert.equal(enSidebar.elementsById.get('status-headline').textContent, 'Codex Bridge · 1 Sessions');
+    assert.equal(enSidebar.elementsById.get('status-headline').textContent, 'Codex Bridge · 1 Session');
     assert.equal(enSidebar.elementsById.get('nav-tab-console').textContent, 'Console');
     assert.equal(enSidebar.elementsById.get('header-ping-btn').textContent, '⚡ Ping');
     assert.equal(enSidebar.elementsById.get('filter-tab-all').textContent, 'All 2');
@@ -2066,6 +2067,16 @@ test('sidecar-ui v0.5.0: bilingual auto/zh-CN/en switching, POST /api/ping 4-hop
     assert.equal(enRow.children[1].children[0].textContent, 'Open');
     assert.equal(enRow.children[1].children[1].textContent, 'Copy Prompt');
     assert.equal(enRow.children[1].children[2].children[1].children[0].textContent, 'Copy for Claude Code');
+
+    // [LOW-4] Clicking Sidebar `⋯` -> `Copy for Claude Code` posts client: 'claude-code' to /api/authorize-conversation!
+    await enRow.children[1].children[2].children[0].click(); // open ⋯ menu
+    await enRow.children[1].children[2].children[1].children[0].click(); // click Copy for Claude Code
+    await enSidebar.flush();
+    assert.equal(enSidebar.elementsById.get('pairing-panel').hidden, false);
+    assert.equal(
+      getStatus(dbPath).authorized_conversations.find(c => c.conversation_id === CONV_DEFAULT)?.client_kind,
+      'claude-code'
+    );
     assert.equal(enSidebar.elementsById.get('notif-label-saved').textContent, 'Saved');
     assert.equal(enSidebar.elementsById.get('notif-label-delivered').textContent, 'Delivered to Chat');
     assert.equal(enSidebar.elementsById.get('notif-label-processed').textContent, 'Processed by Codex');
@@ -2186,19 +2197,40 @@ test('sidecar-ui v0.5.0: bilingual auto/zh-CN/en switching, POST /api/ping 4-hop
     assert.equal(enAux.elementsById.get('bound-conv-codex').hidden, true);
 
     // 8. Switch ui_language to 'zh-CN' via Settings language selector -> persists in SQLite and switches UI & copied prompts to Chinese!
+    // [LOW-2] Verify pairing-panel & ping-result-panel are visible before switching tabs, survive refresh poll, and hide on tab click!
+    assert.equal(enSidebar.elementsById.get('pairing-panel').hidden, false);
+    assert.equal(enSidebar.elementsById.get('ping-result-panel').hidden, false);
+    await enSidebar.elementsById.get('refresh-btn').click();
+    await enSidebar.flush();
+    assert.equal(enSidebar.elementsById.get('pairing-panel').hidden, false, 'Background/refresh status poll must NOT hide pairing-panel');
+    assert.equal(enSidebar.elementsById.get('ping-result-panel').hidden, false, 'Background/refresh status poll must NOT hide ping-result-panel');
+    // Note: CONV_UNBOUND was also authorized in step 7 above, so Sidebar now shows 2 Sessions (plural) in English!
+    assert.equal(enSidebar.elementsById.get('status-headline').textContent, 'Codex Bridge · 2 Sessions');
+
     await enSidebar.elementsById.get('nav-tab-settings').click();
     await enSidebar.flush();
+    assert.equal(enSidebar.elementsById.get('pairing-panel').hidden, true, 'Switching to Settings tab must hide pairing-panel');
+    assert.equal(enSidebar.elementsById.get('ping-result-panel').hidden, true, 'Switching to Settings tab must hide ping-result-panel');
     const enOpt900 = enSidebar.elementsById.get('setting-timeout-select').options.find(o => o.value === '900');
     const enOpt1800 = enSidebar.elementsById.get('setting-timeout-select').options.find(o => o.value === '1800');
     assert.equal(enOpt900.textContent, '15 min');
     assert.equal(enOpt1800.textContent, '30 min (Default)');
     await enSidebar.elementsById.get('setting-language-select').change('zh-CN');
     await enSidebar.flush();
+    assert.equal(enSidebar.elementsById.get('ping-result-panel').hidden, true, 'Locale re-render must keep dismissed ping-result-panel hidden');
     assert.equal(getBridgeSettings(dbPath).ui_language, 'zh-CN');
-    assert.equal(enSidebar.elementsById.get('status-headline').textContent, 'Codex Bridge · 1 个活跃会话');
+    assert.equal(enSidebar.elementsById.get('status-headline').textContent, 'Codex Bridge · 2 个活跃会话');
     assert.equal(enSidebar.elementsById.get('header-ping-btn').textContent, '⚡ 连通测试');
     assert.equal(enSidebar.elementsById.get('ping-overall-pill').textContent, '全部连通 (PASS)');
     assert.equal(enSidebar.elementsById.get('ping-hop-list').children[3].children[1].children[1].textContent, '未安装(已跳过)');
+
+    // Re-open ping-result-panel while on Settings, then click Console tab -> hides ping-result-panel!
+    await enSidebar.elementsById.get('header-ping-btn').click();
+    await enSidebar.flush();
+    assert.equal(enSidebar.elementsById.get('ping-result-panel').hidden, false);
+    await enSidebar.elementsById.get('nav-tab-console').click();
+    await enSidebar.flush();
+    assert.equal(enSidebar.elementsById.get('ping-result-panel').hidden, true, 'Switching to Console tab must hide ping-result-panel');
 
     // Refresh Aux Pane -> picks up persisted ui_language = 'zh-CN' even though navigatorLanguage is 'en-US'!
     await enAux.elementsById.get('refresh-btn').click();
@@ -2208,5 +2240,29 @@ test('sidecar-ui v0.5.0: bilingual auto/zh-CN/en switching, POST /api/ping 4-hop
     assert.equal(enAux.elementsById.get('edit-aux-label-btn').textContent, '修改会话备注');
   } finally {
     await ui.close();
+  }
+
+  // [MEDIUM-8] Verify default startBridgeWebUi GET /api/doctor uses async runBridgeDoctorAsync without blocking concurrent HTTP requests!
+  const asyncDocUi = await startBridgeWebUi({
+    dbPath,
+    port: 0,
+    token: UI_TOKEN,
+    home: join(dir, 'isolated-doc-ui-home'),
+    env: { AGY_CODEX_BRIDGE_TEST_EPHEMERAL_PORT: '1', PATH: '', Path: '' }
+  });
+  try {
+    const docBase = `http://127.0.0.1:${asyncDocUi.port}`;
+    const docHeaders = { 'X-Sidecar-Token': UI_TOKEN };
+    const [docRes, stRes] = await Promise.all([
+      fetch(`${docBase}/api/doctor`, { headers: docHeaders }),
+      fetch(`${docBase}/api/status`, { headers: docHeaders })
+    ]);
+    assert.equal(docRes.status, 200);
+    assert.equal(stRes.status, 200);
+    const docJson = await docRes.json();
+    assert.ok(Array.isArray(docJson.checks));
+    assert.ok(docJson.checks.some(c => c.id === 'node_runtime'));
+  } finally {
+    await asyncDocUi.close();
   }
 }));

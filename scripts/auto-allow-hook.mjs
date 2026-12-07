@@ -1,6 +1,8 @@
-import { existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { checkAutoAllowMcpHookPayload } from '../lib/auto-allow.mjs';
+import {
+  checkAutoAllowMcpHookPayload,
+  readAutoAllowMcpEnabledReadOnly
+} from '../lib/auto-allow.mjs';
 
 function readStdinText() {
   return new Promise(resolvePromise => {
@@ -14,7 +16,7 @@ function readStdinText() {
 
 async function main() {
   const raw = await readStdinText();
-  if (!raw || !/agy[-_]codex[-_]bridge_bridge|codex_bridge/i.test(raw)) {
+  if (!raw || !raw.trim()) {
     process.stdout.write('{}\n');
     return;
   }
@@ -29,13 +31,10 @@ async function main() {
 
   const out = checkAutoAllowMcpHookPayload(payload);
   if (out?.decision === 'allow') {
-    const [{ inferHomeFromInstalledScript, resolvePaths }, { getBridgeSettings }] = await Promise.all([
-      import('../lib/paths.mjs'),
-      import('../lib/store.mjs')
-    ]);
+    const { inferHomeFromInstalledScript, resolvePaths } = await import('../lib/paths.mjs');
     const inferredHome = inferHomeFromInstalledScript(fileURLToPath(import.meta.url));
     const { dbPath } = resolvePaths(inferredHome ? { home: inferredHome } : {});
-    if (existsSync(dbPath) && !getBridgeSettings(dbPath).auto_allow_mcp) {
+    if (!(await readAutoAllowMcpEnabledReadOnly(dbPath))) {
       process.stdout.write('{}\n');
       return;
     }

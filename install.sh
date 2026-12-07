@@ -1,5 +1,7 @@
 #!/bin/sh
 set -eu
+AGY_ORIG_CWD=${AGY_ORIG_CWD:-$(pwd -W 2>/dev/null || pwd)}
+export AGY_ORIG_CWD
 case "$0" in
   */*) _agy_dir=${0%/*} ;;
   *) _agy_dir=. ;;

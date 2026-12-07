@@ -1,7 +1,10 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
-import { checkAutoAllowMcpHookPayload } from '../lib/auto-allow.mjs';
+import {
+  checkAutoAllowMcpHookPayload,
+  readAutoAllowMcpEnabledReadOnly
+} from '../lib/auto-allow.mjs';
 import {
   formatDoctorReportText,
   formatPingReportText,
@@ -19,10 +22,9 @@ import {
   bindFromHookPayload,
   cancelTask,
   checkStopHookPayload,
-  clearHistory,
-  createBindCommand,
-  getBridgeSettings,
-  getNotification,
+      clearHistory,
+      createBindCommand,
+      getNotification,
   getNotifications,
   getStatus,
   getTaskDetail,
@@ -97,6 +99,8 @@ async function main() {
       client: { type: 'string' },
       'start-line': { type: 'string' },
       'max-lines': { type: 'string' },
+      'char-offset': { type: 'string' },
+      'max-chars': { type: 'string' },
       'no-verify-sha256': { type: 'boolean', default: false },
       mode: { type: 'string' },
       wait: { type: 'string' },
@@ -198,7 +202,7 @@ async function main() {
       const raw = await readStdinText();
       const payload = raw.trim() ? JSON.parse(raw) : {};
       const out = checkAutoAllowMcpHookPayload(payload);
-      if (out?.decision === 'allow' && existsSync(dbPath) && !getBridgeSettings(dbPath).auto_allow_mcp) {
+      if (out?.decision === 'allow' && !(await readAutoAllowMcpEnabledReadOnly(dbPath))) {
         printJson({});
         return;
       }
@@ -391,17 +395,27 @@ async function main() {
 
   if (command === 'read-attachment') {
     const attId = positionals[1];
-    if (!attId) throw new Error('Usage: bridge.mjs read-attachment <attachment_id> [--start-line N] [--max-lines N]');
+    if (!attId) {
+      throw new Error('Usage: bridge.mjs read-attachment <attachment_id> [--start-line N] [--max-lines N] [--char-offset N] [--max-chars N]');
+    }
     const startLine = values['start-line'] !== undefined
       ? parseCliIntegerOption(values['start-line'], '--start-line')
       : undefined;
     const maxLines = values['max-lines'] !== undefined
       ? parseCliIntegerOption(values['max-lines'], '--max-lines')
       : undefined;
+    const charOffset = values['char-offset'] !== undefined
+      ? parseCliIntegerOption(values['char-offset'], '--char-offset')
+      : undefined;
+    const maxChars = values['max-chars'] !== undefined
+      ? parseCliIntegerOption(values['max-chars'], '--max-chars')
+      : undefined;
     printJson(readAttachment(dbPath, {
       attachment_id: attId,
       ...(startLine !== undefined ? { start_line: startLine } : {}),
       ...(maxLines !== undefined ? { max_lines: maxLines } : {}),
+      ...(charOffset !== undefined ? { char_offset: charOffset } : {}),
+      ...(maxChars !== undefined ? { max_chars: maxChars } : {}),
       verify_sha256: !values['no-verify-sha256']
     }));
     return;

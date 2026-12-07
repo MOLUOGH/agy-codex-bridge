@@ -4,6 +4,7 @@ param(
   [Parameter(ValueFromRemainingArguments = $true)][string[]]$Arguments
 )
 $ErrorActionPreference = 'Stop'
+$origCwd = (Get-Location).ProviderPath
 
 $fastCandidates = @()
 foreach ($nc in @(Get-Command node -CommandType Application -All -ErrorAction SilentlyContinue)) {
@@ -35,10 +36,59 @@ if (Test-Path -LiteralPath $agyNodeCmd) {
   } catch {}
 }
 
+function Format-BatchEnvValue([string]$val) {
+  if ($null -eq $val) { return '' }
+  if ($val -match "[\r\n`0]") {
+    throw 'Invalid control character in Windows batch argument'
+  }
+  $prepared = $val
+  if ($prepared.Contains('"')) {
+    if ($prepared -match '[&|<>^()%!]') {
+      throw 'Unsafe double-quote combined with cmd.exe metacharacters in Windows batch argument'
+    }
+    $prepared = [regex]::Replace($prepared, '(\\*)"', '$1$1\"')
+  }
+  return [regex]::Replace($prepared, '(\\+)$', '$1$1')
+}
+
 function Test-BridgeNodeCandidate($cand) {
   if (-not $cand -or -not $cand.Path -or ($cand.Path -is [System.Array])) { return $false }
   $candPath = [string]$cand.Path
   if (-not (Test-Path -LiteralPath $candPath)) { return $false }
+  if ($candPath -match '\.(?:cmd|bat)$') {
+    if ($candPath -match '["\r\n]') { return $false }
+    try {
+      $probePsi = New-Object System.Diagnostics.ProcessStartInfo
+      $probePsi.FileName = if ($env:ComSpec) { $env:ComSpec } else { 'cmd.exe' }
+      $probePsi.Arguments = '/d /v:off /s /c ""%_AGY_CMD_FILE%" "%_AGY_CMD_ARG_0%""'
+      $probePsi.UseShellExecute = $false
+      $probePsi.CreateNoWindow = $true
+      $probePsi.RedirectStandardOutput = $true
+      $probePsi.RedirectStandardError = $true
+      if ($cand.Electron) { $probePsi.EnvironmentVariables['ELECTRON_RUN_AS_NODE'] = '1' }
+      $probePsi.EnvironmentVariables['NODE_NO_WARNINGS'] = '1'
+      $probePsi.EnvironmentVariables['_AGY_CMD_FILE'] = [regex]::Replace($candPath, '(\\+)$', '$1$1')
+      $probePsi.EnvironmentVariables['_AGY_CMD_ARG_0'] = '--version'
+      $probeProc = [System.Diagnostics.Process]::Start($probePsi)
+      try {
+        $probeVer = $probeProc.StandardOutput.ReadToEnd()
+        [void]$probeProc.StandardError.ReadToEnd()
+        $probeProc.WaitForExit()
+        if ($probeProc.ExitCode -eq 0 -and "$probeVer".Trim() -match '^v(\d+)\.(\d+)\.\d+') {
+          $maj = [int]$Matches[1]
+          $min = [int]$Matches[2]
+          if ($maj -gt 22 -or ($maj -eq 22 -and $min -ge 13)) {
+            return $true
+          }
+        }
+      } finally {
+        try { $probeProc.Dispose() } catch {}
+      }
+    } catch {
+      return $false
+    }
+    return $false
+  }
   $prevElectron = $env:ELECTRON_RUN_AS_NODE
   $prevNoWarn = $env:NODE_NO_WARNINGS
   $prevEap = $ErrorActionPreference
@@ -229,153 +279,148 @@ $scriptRel = if ($Mode -eq 'Uninstall') {
 $scriptPath = Join-Path $PSScriptRoot $scriptRel
 [string[]]$childArgs = if ($Mode -eq 'Doctor') { @('doctor') + $extraArgs } else { $extraArgs }
 
-if ($Mode -eq 'Uninstall') {
-  $tempDir = if ($env:TEMP) { $env:TEMP } elseif ($env:TMP) { $env:TMP } else { $env:USERPROFILE }
-  if ($tempDir -and (Test-Path -LiteralPath $tempDir)) { Set-Location -LiteralPath $tempDir }
-}
-
-function Format-Win32Arg([string]$arg) {
-  if ($null -eq $arg -or $arg.Length -eq 0) { return '""' }
-  if ($arg -notmatch '[\s"]') { return $arg }
-  $sb = New-Object System.Text.StringBuilder
-  [void]$sb.Append('"')
-  $bsCount = 0
-  for ($i = 0; $i -lt $arg.Length; $i++) {
-    $ch = $arg[$i]
-    if ($ch -eq '\') {
-      $bsCount++
-    } elseif ($ch -eq '"') {
-      if ($bsCount -gt 0) { [void]$sb.Append('\', $bsCount * 2); $bsCount = 0 }
-      [void]$sb.Append('\"')
-    } else {
-      if ($bsCount -gt 0) { [void]$sb.Append('\', $bsCount); $bsCount = 0 }
-      [void]$sb.Append($ch)
-    }
-  }
-  if ($bsCount -gt 0) { [void]$sb.Append('\', $bsCount * 2) }
-  [void]$sb.Append('"')
-  return $sb.ToString()
-}
-
-function Format-CmdArg([string]$arg) {
-  if ($null -eq $arg -or $arg.Length -eq 0) { return '""' }
-  if ($arg -notmatch '[\s"&|<>^()!%;,=]') { return $arg }
-  $sb = New-Object System.Text.StringBuilder
-  [void]$sb.Append('"')
-  $bsCount = 0
-  for ($i = 0; $i -lt $arg.Length; $i++) {
-    $ch = $arg[$i]
-    if ($ch -eq '\') {
-      $bsCount++
-    } elseif ($ch -eq '"') {
-      if ($bsCount -gt 0) { [void]$sb.Append('\', $bsCount * 2); $bsCount = 0 }
-      [void]$sb.Append('\"')
-    } else {
-      if ($bsCount -gt 0) { [void]$sb.Append('\', $bsCount); $bsCount = 0 }
-      [void]$sb.Append($ch)
-    }
-  }
-  if ($bsCount -gt 0) { [void]$sb.Append('\', $bsCount * 2) }
-  [void]$sb.Append('"')
-  return $sb.ToString()
-}
-
-# Launch both native .exe runtimes and .cmd/.bat shims via ProcessStartInfo with explicit UTF-8
-# StreamReaders so caller env vars are never mutated, headless FreeConsole() runners cannot
-# corrupt Unicode via OEM CP437/CP936, and PowerShell pipelines ($x = & install.ps1 / | Out-Null) work.
-$psi = New-Object System.Diagnostics.ProcessStartInfo
-$isBatchRuntime = ([string]$selected.Path -match '\.(?:cmd|bat)$')
-if ($isBatchRuntime) {
-  $comSpec = if ($env:ComSpec) { $env:ComSpec } else { 'cmd.exe' }
-  $psi.FileName = $comSpec
-  [string[]]$batchArgs = @([string]$selected.Path, [string]$scriptPath) + $childArgs
-  $innerCmd = (($batchArgs | ForEach-Object { Format-CmdArg ([string]$_) }) -join ' ')
-  $psi.Arguments = '/d /s /c "' + $innerCmd + '"'
-} else {
-  $psi.FileName = [string]$selected.Path
-  [string[]]$allArgs = @([string]$scriptPath) + $childArgs
-  $psi.Arguments = (($allArgs | ForEach-Object { Format-Win32Arg ([string]$_) }) -join ' ')
-}
-$psi.WorkingDirectory = (Get-Location).ProviderPath
-$psi.UseShellExecute = $false
-$psi.CreateNoWindow = $true
-$psi.RedirectStandardOutput = $true
-$psi.RedirectStandardError = $true
-if ($selected.Electron) { $psi.EnvironmentVariables['ELECTRON_RUN_AS_NODE'] = '1' }
-$psi.EnvironmentVariables['NODE_NO_WARNINGS'] = '1'
-$psi.EnvironmentVariables['NODE_USE_ENV_PROXY'] = '0'
-
-$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-$proc = [System.Diagnostics.Process]::Start($psi)
-$outReader = $null
-$errReader = $null
-$outText = ''
-$errText = ''
 $exitCode = 0
 try {
-  $outReader = New-Object System.IO.StreamReader($proc.StandardOutput.BaseStream, $utf8NoBom)
-  $errReader = New-Object System.IO.StreamReader($proc.StandardError.BaseStream, $utf8NoBom)
-  $tOut = $outReader.ReadToEndAsync()
-  $tErr = $errReader.ReadToEndAsync()
-  $proc.WaitForExit()
-  $tOut.Wait()
-  $tErr.Wait()
-  $outText = $tOut.Result
-  $errText = $tErr.Result
-  $exitCode = [int]$proc.ExitCode
-} finally {
-  if ($outReader) { try { $outReader.Dispose() } catch {} }
-  if ($errReader) { try { $errReader.Dispose() } catch {} }
-  try { $proc.Dispose() } catch {}
-}
-
-$invLine = [string]$MyInvocation.Line
-$invPrefix = if ($invLine -and $MyInvocation.OffsetInLine -gt 1) {
-  $invLine.Substring(0, [Math]::Min($invLine.Length, $MyInvocation.OffsetInLine - 1))
-} else { '' }
-$isPsCaptured = (($MyInvocation.PipelineLength -gt 1) -and (-not [string]::IsNullOrWhiteSpace($invLine))) -or ($invPrefix -match '(?:=|\()\s*$')
-
-$prevConsoleOutEnc = $null
-$utf8ConsoleReady = $false
-try {
-  if ([Console]::OutputEncoding.CodePage -eq 65001) {
-    $utf8ConsoleReady = $true
-  } else {
-    $prevConsoleOutEnc = [Console]::OutputEncoding
-    [Console]::OutputEncoding = $utf8NoBom
-    $utf8ConsoleReady = ([Console]::OutputEncoding.CodePage -eq 65001)
+  if ($Mode -eq 'Uninstall') {
+    $tempDir = if ($env:TEMP) { $env:TEMP } elseif ($env:TMP) { $env:TMP } else { $env:USERPROFILE }
+    if ($tempDir -and (Test-Path -LiteralPath $tempDir)) { Set-Location -LiteralPath $tempDir }
   }
-} catch {}
 
-try {
-  if ($outText) {
-    if ([Console]::IsOutputRedirected -and -not $utf8ConsoleReady -and -not $isPsCaptured) {
-      # Headless redirected execution without a Win32 console handle (e.g. CI service / FreeConsole()):
-      # write raw UTF-8 bytes directly to STD_OUTPUT_HANDLE so CP437/CP936 cannot corrupt Unicode.
-      $outBytes = $utf8NoBom.GetBytes($outText)
-      $outDst = [Console]::OpenStandardOutput()
-      $outDst.Write($outBytes, 0, $outBytes.Length)
-      $outDst.Flush()
-    } else {
-      $trimmedOut = $outText -replace '\r?\n$', ''
-      foreach ($line in ($trimmedOut -split '\r?\n')) {
-        Write-Output $line
+  function Format-Win32Arg([string]$arg) {
+    if ($null -eq $arg -or $arg.Length -eq 0) { return '""' }
+    if ($arg -notmatch '[\s"]') { return $arg }
+    $sb = New-Object System.Text.StringBuilder
+    [void]$sb.Append('"')
+    $bsCount = 0
+    for ($i = 0; $i -lt $arg.Length; $i++) {
+      $ch = $arg[$i]
+      if ($ch -eq '\') {
+        $bsCount++
+      } elseif ($ch -eq '"') {
+        if ($bsCount -gt 0) { [void]$sb.Append('\', $bsCount * 2); $bsCount = 0 }
+        [void]$sb.Append('\"')
+      } else {
+        if ($bsCount -gt 0) { [void]$sb.Append('\', $bsCount); $bsCount = 0 }
+        [void]$sb.Append($ch)
       }
     }
+    if ($bsCount -gt 0) { [void]$sb.Append('\', $bsCount * 2) }
+    [void]$sb.Append('"')
+    return $sb.ToString()
   }
-  if ($errText) {
-    if ([Console]::IsErrorRedirected) {
-      $errBytes = $utf8NoBom.GetBytes($errText)
-      $errDst = [Console]::OpenStandardError()
-      $errDst.Write($errBytes, 0, $errBytes.Length)
-      $errDst.Flush()
+
+  # Launch both native .exe runtimes and .cmd/.bat shims via ProcessStartInfo with explicit UTF-8
+  # StreamReaders so caller env vars are never mutated, headless FreeConsole() runners cannot
+  # corrupt Unicode via OEM CP437/CP936, and PowerShell pipelines ($x = & install.ps1 / | Out-Null) work.
+  $psi = New-Object System.Diagnostics.ProcessStartInfo
+  $psi.WorkingDirectory = (Get-Location).ProviderPath
+  $psi.UseShellExecute = $false
+  $psi.CreateNoWindow = $true
+  $psi.RedirectStandardOutput = $true
+  $psi.RedirectStandardError = $true
+  if ($selected.Electron) { $psi.EnvironmentVariables['ELECTRON_RUN_AS_NODE'] = '1' }
+  $psi.EnvironmentVariables['NODE_NO_WARNINGS'] = '1'
+  $psi.EnvironmentVariables['NODE_USE_ENV_PROXY'] = '0'
+  $psi.EnvironmentVariables['AGY_ORIG_CWD'] = if ($env:AGY_ORIG_CWD) { [string]$env:AGY_ORIG_CWD } else { [string]$origCwd }
+
+  $isBatchRuntime = ([string]$selected.Path -match '\.(?:cmd|bat)$')
+  if ($isBatchRuntime) {
+    $comSpec = if ($env:ComSpec) { $env:ComSpec } else { 'cmd.exe' }
+    $psi.FileName = $comSpec
+    $staleEnvKeys = @()
+    foreach ($ek in $psi.EnvironmentVariables.Keys) {
+      if ([string]$ek -match '^_AGY_CMD_(?:FILE|ARG_\d+)$') { $staleEnvKeys += [string]$ek }
+    }
+    foreach ($sk in $staleEnvKeys) { $psi.EnvironmentVariables.Remove($sk) }
+    $psi.EnvironmentVariables['_AGY_CMD_FILE'] = [regex]::Replace([string]$selected.Path, '(\\+)$', '$1$1')
+    [string[]]$allBatchArgs = @([string]$scriptPath) + $childArgs
+    $cmdRefs = @('"%_AGY_CMD_FILE%"')
+    for ($idx = 0; $idx -lt $allBatchArgs.Length; $idx++) {
+      $psi.EnvironmentVariables["_AGY_CMD_ARG_$idx"] = (Format-BatchEnvValue ([string]$allBatchArgs[$idx]))
+      $cmdRefs += ('"%_AGY_CMD_ARG_' + $idx + '%"')
+    }
+    $psi.Arguments = '/d /v:off /s /c "' + ($cmdRefs -join ' ') + '"'
+  } else {
+    $psi.FileName = [string]$selected.Path
+    [string[]]$allArgs = @([string]$scriptPath) + $childArgs
+    $psi.Arguments = (($allArgs | ForEach-Object { Format-Win32Arg ([string]$_) }) -join ' ')
+  }
+
+  $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+  $proc = [System.Diagnostics.Process]::Start($psi)
+  $outReader = $null
+  $errReader = $null
+  $outText = ''
+  $errText = ''
+  try {
+    $outReader = New-Object System.IO.StreamReader($proc.StandardOutput.BaseStream, $utf8NoBom)
+    $errReader = New-Object System.IO.StreamReader($proc.StandardError.BaseStream, $utf8NoBom)
+    $tOut = $outReader.ReadToEndAsync()
+    $tErr = $errReader.ReadToEndAsync()
+    $proc.WaitForExit()
+    $tOut.Wait()
+    $tErr.Wait()
+    $outText = $tOut.Result
+    $errText = $tErr.Result
+    $exitCode = [int]$proc.ExitCode
+  } finally {
+    if ($outReader) { try { $outReader.Dispose() } catch {} }
+    if ($errReader) { try { $errReader.Dispose() } catch {} }
+    try { $proc.Dispose() } catch {}
+  }
+
+  $invLine = [string]$MyInvocation.Line
+  $invPrefix = if ($invLine -and $MyInvocation.OffsetInLine -gt 1) {
+    $invLine.Substring(0, [Math]::Min($invLine.Length, $MyInvocation.OffsetInLine - 1))
+  } else { '' }
+  $isPsCaptured = (($MyInvocation.PipelineLength -gt 1) -and (-not [string]::IsNullOrWhiteSpace($invLine))) -or ($invPrefix -match '(?:=|\()\s*$')
+
+  $prevConsoleOutEnc = $null
+  $utf8ConsoleReady = $false
+  try {
+    if ([Console]::OutputEncoding.CodePage -eq 65001) {
+      $utf8ConsoleReady = $true
     } else {
-      [Console]::Error.Write($errText)
+      $prevConsoleOutEnc = [Console]::OutputEncoding
+      [Console]::OutputEncoding = $utf8NoBom
+      $utf8ConsoleReady = ([Console]::OutputEncoding.CodePage -eq 65001)
+    }
+  } catch {}
+
+  try {
+    if ($outText) {
+      if ([Console]::IsOutputRedirected -and -not $utf8ConsoleReady -and -not $isPsCaptured) {
+        # Headless redirected execution without a Win32 console handle (e.g. CI service / FreeConsole()):
+        # write raw UTF-8 bytes directly to STD_OUTPUT_HANDLE so CP437/CP936 cannot corrupt Unicode.
+        $outBytes = $utf8NoBom.GetBytes($outText)
+        $outDst = [Console]::OpenStandardOutput()
+        $outDst.Write($outBytes, 0, $outBytes.Length)
+        $outDst.Flush()
+      } else {
+        $trimmedOut = $outText -replace '\r?\n$', ''
+        foreach ($line in ($trimmedOut -split '\r?\n')) {
+          Write-Output $line
+        }
+      }
+    }
+    if ($errText) {
+      if ([Console]::IsErrorRedirected) {
+        $errBytes = $utf8NoBom.GetBytes($errText)
+        $errDst = [Console]::OpenStandardError()
+        $errDst.Write($errBytes, 0, $errBytes.Length)
+        $errDst.Flush()
+      } else {
+        [Console]::Error.Write($errText)
+      }
+    }
+  } finally {
+    if ($null -ne $prevConsoleOutEnc) {
+      try { [Console]::OutputEncoding = $prevConsoleOutEnc } catch {}
     }
   }
 } finally {
-  if ($null -ne $prevConsoleOutEnc) {
-    try { [Console]::OutputEncoding = $prevConsoleOutEnc } catch {}
+  if ($origCwd -and (Test-Path -LiteralPath $origCwd)) {
+    try { Set-Location -LiteralPath $origCwd } catch {}
   }
 }
 exit $exitCode

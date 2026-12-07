@@ -259,6 +259,13 @@ test('updater: release bundle pack/unpack, build-release CLI, and tamper/path-tr
   assert.equal(bundle.id, 'agy-codex-bridge');
   assert.equal(bundle.version, '0.5.0-beta.1');
   assert.equal(bundle.files.some(f => f.path.startsWith('docs/images/')), false);
+  // [LOW-3] Verify deterministic UTF-16 code-unit sort (NOT locale-dependent localeCompare where 'assets/' precedes 'CHANGELOG.md')
+  for (let i = 1; i < bundle.files.length; i++) {
+    assert.ok(
+      bundle.files[i - 1].path < bundle.files[i].path,
+      `Expected code-unit order: "${bundle.files[i - 1].path}" < "${bundle.files[i].path}"`
+    );
+  }
 
   const { bytes: gz } = encodeReleaseBundle(bundle);
   const decoded = decodeReleaseBundle(gz, '0.5.0-beta.1');
@@ -364,6 +371,40 @@ test('updater & settings e2e: runtime settings, idle guard, SHA-256 verification
   );
   assert.equal(bridgeCliHookOff.status, 0);
   assert.deepEqual(JSON.parse(bridgeCliHookOff.stdout.trim()), {});
+
+  // [HIGH-1b/c] Even when auto_allow_mcp is false AND JSON uses \u005f unicode escapes, deny & force_ask STILL fire!
+  const escapedDenyRun = spawnSync(
+    process.execPath,
+    [join(initialInstall.installDir, 'scripts', 'auto-allow-hook.mjs')],
+    {
+      env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+      input: '{"toolCall":{"name":"mcp_codex\\u005fbridge_ask_codex","args":{"prompt":"x","sandbox":"danger-full-access"}}}',
+      encoding: 'utf8'
+    }
+  );
+  assert.equal(escapedDenyRun.status, 0);
+  assert.equal(JSON.parse(escapedDenyRun.stdout.trim()).decision, 'deny');
+
+  const forceAskWhenOffRun = spawnSync(
+    process.execPath,
+    [join(initialInstall.installDir, 'scripts', 'auto-allow-hook.mjs')],
+    {
+      env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+      input: JSON.stringify({
+        toolCall: {
+          name: 'call_mcp_tool',
+          arguments: {
+            ServerName: 'codex_bridge',
+            ToolName: 'ask_codex',
+            input: { prompt: 'write file', sandbox: 'workspace-write' }
+          }
+        }
+      }),
+      encoding: 'utf8'
+    }
+  );
+  assert.equal(forceAskWhenOffRun.status, 0);
+  assert.equal(JSON.parse(forceAskWhenOffRun.stdout.trim()).decision, 'force_ask');
 
   // Re-enabling auto_allow_mcp restores grants & allows hook
   updateBridgeSettings(dbPath, { auto_allow_mcp: true });

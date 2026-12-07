@@ -29,4 +29,4 @@
 
 - **Windows**：`powershell -NoProfile -ExecutionPolicy Bypass -File ./uninstall.ps1`
 - **macOS / Linux**：`sh ./uninstall.sh`
-- 默认清理 `~/.gemini/antigravity/plugin_data/agy-codex-bridge` 插件数据库与托管附件目录、移除本插件注册的本地 MCP 允许项，并无损移除 `~/.codex/config.toml` 与 `~/.claude.json` 中归属本插件的 `codex_bridge` 条目（传入 `--keep-settings` 可保留绑定关系与历史任务记录，传入 `--skip-claude` / `--skip-codex` 可跳过对应端清理）。原生聊天记录与其他配置始终完整保留。
+- 默认清理 `~/.gemini/antigravity/plugin_data/agy-codex-bridge` 插件数据库与托管附件目录、移除本插件注册的本地 MCP 允许项，并无损移除 `~/.codex/config.toml` 与 `~/.claude.json` 中归属本插件的 `codex_bridge` 条目（传入 `--keep-settings` 可保留绑定关系与历史任务记录，传入 `--claude` / `--skip-claude` / `--claude-config <path>` 或 `--skip-codex` 可显式指定或跳过对应端配置清理；若用户配置文件本身存在语法损坏，卸载器会保留原文件不作修改并继续完成插件目录清理）。原生聊天记录与其他配置始终完整保留。

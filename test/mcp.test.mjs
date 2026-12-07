@@ -429,4 +429,76 @@ test('mcp stdio: non-blocking async wait_seconds allows concurrent ping/status a
 
   stdin.end();
   await serverDone;
+
+  // [MEDIUM-8 & C4] Verify SIGINT/SIGTERM listeners do not leak across serveMcpStdio runs,
+  // signal termination immediately aborts in-flight calls without executing buffered tail,
+  // and GET_STATUS_TOOL.description documents ask_counts, recent_asks, attachments, and client_kind!
+  const listToolsResp = await agyDispatcher.handleMessage({
+    jsonrpc: '2.0',
+    id: 'list-check',
+    method: 'tools/list',
+    params: {}
+  });
+  const getStatusDef = listToolsResp.result.tools.find(t => t.name === 'get_status');
+  for (const fieldName of ['ask_counts', 'recent_asks', 'attachments', 'client_kind']) {
+    assert.ok(
+      getStatusDef.description.includes(fieldName),
+      `Expected get_status description to mention ${fieldName}`
+    );
+  }
+
+  const baseSigInt = process.listenerCount('SIGINT');
+  const baseSigTerm = process.listenerCount('SIGTERM');
+
+  const stdinClean = new PassThrough();
+  const stdoutClean = new PassThrough();
+  const cleanDone = serveMcpStdio({
+    dbPath,
+    role: 'codex',
+    stdin: stdinClean,
+    stdout: stdoutClean,
+    exitOnSignal: false
+  });
+  assert.equal(process.listenerCount('SIGINT'), baseSigInt + 1);
+  assert.equal(process.listenerCount('SIGTERM'), baseSigTerm + 1);
+  stdinClean.end();
+  await cleanDone;
+  assert.equal(process.listenerCount('SIGINT'), baseSigInt, 'SIGINT listener must be removed when serveMcpStdio finishes');
+  assert.equal(process.listenerCount('SIGTERM'), baseSigTerm, 'SIGTERM listener must be removed when serveMcpStdio finishes');
+
+  // Verify signal termination immediately calls dispatcher.abortAll() and skips buffered tail!
+  const stdinSig = new PassThrough();
+  const stdoutSig = new PassThrough();
+  let sigOut = '';
+  stdoutSig.setEncoding('utf8');
+  stdoutSig.on('data', chunk => { sigOut += chunk; });
+
+  const sigDone = serveMcpStdio({
+    dbPath,
+    role: 'codex',
+    stdin: stdinSig,
+    stdout: stdoutSig,
+    storeOptions: { pollIntervalMs: 30 },
+    exitOnSignal: false
+  });
+  stdinSig.write(`${JSON.stringify({ jsonrpc: '2.0', id: 'sig-task', method: 'tools/call', params: { name: 'send_task', arguments: { prompt: 'Wait then abort on signal' } } })}\n`);
+  while (!sigOut.includes('"sig-task"')) {
+    await new Promise(r => setTimeout(r, 15));
+  }
+  const sigTaskLine = sigOut.trim().split('\n').find(l => l.includes('"sig-task"'));
+  const sigTaskId = JSON.parse(JSON.parse(sigTaskLine).result.content[0].text).task_id;
+
+  // Start a 25s in-flight wait AND leave an unterminated trailing line (no newline) in buffer
+  stdinSig.write(`${JSON.stringify({ jsonrpc: '2.0', id: 'sig-wait', method: 'tools/call', params: { name: 'get_result', arguments: { task_id: sigTaskId, wait_seconds: 25 } } })}\n`);
+  stdinSig.write(JSON.stringify({ jsonrpc: '2.0', id: 'unflushed-tail-wait', method: 'tools/call', params: { name: 'get_result', arguments: { task_id: sigTaskId, wait_seconds: 25 } } }));
+  await new Promise(r => setTimeout(r, 40));
+
+  const sigStart = performance.now();
+  process.emit('SIGTERM');
+  await sigDone;
+  const sigElapsed = performance.now() - sigStart;
+  assert.ok(sigElapsed < 1000, `Expected immediate abort on SIGTERM without waiting 25s tail, took ${sigElapsed}ms`);
+  assert.equal(sigOut.includes('unflushed-tail-wait'), false, 'Signal termination must abort immediately without running buffered tail');
+  assert.equal(process.listenerCount('SIGINT'), baseSigInt);
+  assert.equal(process.listenerCount('SIGTERM'), baseSigTerm);
 }));

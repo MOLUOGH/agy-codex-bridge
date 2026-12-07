@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import {
   existsSync,
   mkdirSync,
@@ -7,13 +8,21 @@ import {
   rmSync,
   symlinkSync,
   unlinkSync,
+  utimesSync,
   writeFileSync
 } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import test from 'node:test';
-import { countUtf8Lines } from '../lib/attachments.mjs';
+import {
+  DEFAULT_READ_ATTACHMENT_CHARS,
+  countUtf8Lines,
+  getAttachmentsRootDir,
+  sweepOrphanedDiskAttachments,
+  writeManagedAttachmentFile
+} from '../lib/attachments.mjs';
 import { createBridgeMcpDispatcher } from '../lib/mcp.mjs';
 import { startBridgeWebUi } from '../lib/sidecar-ui.mjs';
 import {
@@ -310,4 +319,170 @@ test('attachments: >32KB prompt, >64KB submit_result, >64KB notify_codex, read_a
   assert.equal(pruned.pruned_tasks_count, 1);
   assert.equal(existsSync(oldAttPath), false, 'Retention pruning must remove orphaned attachment files on disk');
   assert.equal(existsSync(big620Att.file_path), true, 'Retained recent task attachment must remain on disk');
+}));
+
+test('attachments regressions [HIGH-4, MEDIUM-7]: TOCTOU-safe orphan sweep (2m grace + SQLite recheck + 15m tmp prune) and single-line >200KB read_attachment char_offset/max_chars pagination', () => withTempDir(async dir => {
+  const dbPath = join(dir, 'plugin_data', 'bridge.sqlite3');
+  initializeStore(dbPath);
+  bindConversationDirect(dbPath, CONV_ID);
+
+  // 1. [HIGH-4] Multi-process TOCTOU race protection in sweepOrphanedDiskAttachments
+  const freshOrphan = writeManagedAttachmentFile({
+    dbPath,
+    content: 'fresh in-flight >32KB attachment not yet committed in SQLite',
+    title: 'Fresh In-Flight'
+  });
+  const concurrentCommitted = writeManagedAttachmentFile({
+    dbPath,
+    content: 'committed by concurrent writer after snapshot was taken',
+    title: 'Concurrent Committed'
+  });
+  const trueStaleOrphan = writeManagedAttachmentFile({
+    dbPath,
+    content: 'genuinely orphaned disk file older than 2 minutes',
+    title: 'Stale Orphan'
+  });
+
+  const monthDir = dirname(trueStaleOrphan.file_path);
+  const freshTmp = join(monthDir, '.agy-att-fresh.tmp');
+  const staleTmp = join(monthDir, '.agy-att-stale.tmp');
+  writeFileSync(freshTmp, 'fresh-tmp', 'utf8');
+  writeFileSync(staleTmp, 'stale-tmp', 'utf8');
+
+  const nowSecVal = Date.now() / 1000;
+  // Backdate concurrentCommitted & trueStaleOrphan to 3 minutes ago (> 120_000ms grace), and staleTmp to 20 minutes ago (> 900_000ms)
+  utimesSync(concurrentCommitted.file_path, nowSecVal - 180, nowSecVal - 180);
+  utimesSync(trueStaleOrphan.file_path, nowSecVal - 180, nowSecVal - 180);
+  utimesSync(freshTmp, nowSecVal - 60, nowSecVal - 60);
+  utimesSync(staleTmp, nowSecVal - 1200, nowSecVal - 1200);
+
+  // Simulate Process B committing concurrentCommitted into SQLite AFTER Process A took an empty validRelPathsSet snapshot!
+  const writerDb = new DatabaseSync(dbPath);
+  try {
+    writerDb.prepare(`
+      INSERT INTO attachments (
+        id, source_kind, source_id, conversation_id, field_name, title, ext,
+        rel_path, sha256, byte_size, char_count, line_count, preview_head, preview_tail, created
+      ) VALUES (?, 'task_prompt', '00000000-0000-4000-8000-000000000099', ?, 'prompt', ?, ?, ?, ?, ?, ?, ?, '', '', ?)
+    `).run(
+      concurrentCommitted.id,
+      CONV_ID,
+      concurrentCommitted.title,
+      concurrentCommitted.ext,
+      concurrentCommitted.rel_path,
+      concurrentCommitted.sha256,
+      concurrentCommitted.byte_size,
+      concurrentCommitted.char_count,
+      concurrentCommitted.line_count,
+      nowSecVal
+    );
+  } finally {
+    writerDb.close();
+  }
+
+  const sweptCount = sweepOrphanedDiskAttachments(dbPath, new Set());
+  assert.equal(sweptCount, 2, 'Expected only trueStaleOrphan + staleTmp to be swept');
+  assert.equal(existsSync(freshOrphan.file_path), true, 'Fresh (<2m) file must survive orphan sweep');
+  assert.equal(existsSync(concurrentCommitted.file_path), true, 'SQLite re-query before unlinkSync must preserve concurrently committed attachment');
+  assert.equal(existsSync(freshTmp), true, 'Fresh (<15m) .agy-att-*.tmp file must survive');
+  assert.equal(existsSync(trueStaleOrphan.file_path), false, 'Unreferenced file >2m old must be unlinked');
+  assert.equal(existsSync(staleTmp), false, 'Stale .agy-att-*.tmp file >15m old must be pruned');
+  assert.ok(getAttachmentsRootDir(dbPath));
+
+  // 2. [MEDIUM-7] Single-line >200KB minified JSON with surrogate pair straddling the 64,000-char boundary!
+  // Put '🚀' (\uD83D\uDE80, length 2) starting at index 63,999 (so index 63,999 is high surrogate and 64,000 is low surrogate!)
+  const prefixBeforeEmoji = '{"payload":"' + 'x'.repeat(63_999 - 12);
+  assert.equal(prefixBeforeEmoji.length, 63_999);
+  const singleLineHugeJson = prefixBeforeEmoji + '🚀' + 'y'.repeat(140_000) + '"}';
+  assert.equal(countUtf8Lines(singleLineHugeJson), 1);
+
+  const taskSingle = await sendTask(dbPath, {
+    prompt: 'Single-line JSON test',
+    attachments: [{ title: 'Minified Bundle', content: singleLineHugeJson, ext: 'json' }]
+  });
+  const jsonAtt = taskSingle.attachments[0];
+  const codexMcp = createBridgeMcpDispatcher({ dbPath, role: 'codex' });
+
+  const chunks = [];
+  let lineCursor = 1;
+  let charCursor = 0;
+  let callCount = 0;
+  while (lineCursor !== null) {
+    callCount++;
+    const resp = await codexMcp.handleMessage({
+      jsonrpc: '2.0',
+      id: 500 + callCount,
+      method: 'tools/call',
+      params: {
+        name: 'read_attachment',
+        arguments: {
+          attachment_id: jsonAtt.id,
+          start_line: lineCursor,
+          char_offset: charCursor
+        }
+      }
+    });
+    assert.equal(Boolean(resp.result.isError), false, JSON.stringify(resp));
+    const page = JSON.parse(resp.result.content[0].text);
+    assert.ok(page.content.length <= DEFAULT_READ_ATTACHMENT_CHARS);
+    assert.equal(page.returned_chars, page.content.length);
+    // Ensure zero lone surrogates in returned slice!
+    assert.equal(
+      /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?:^|[^\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(page.content),
+      false,
+      `Page ${callCount} split a UTF-16 surrogate pair!`
+    );
+    if (callCount === 1) {
+      assert.equal(page.content.length, 63_999, 'First page must back off 1 char to avoid splitting surrogate pair at 63999..64000');
+      assert.equal(page.line_truncated, true);
+      assert.equal(page.next_start_line, 1);
+      assert.equal(page.next_char_offset, 63_999);
+    }
+    chunks.push(page.content);
+    if (page.has_more) {
+      lineCursor = page.next_start_line;
+      charCursor = page.line_truncated ? page.next_char_offset : 0;
+    } else {
+      lineCursor = null;
+    }
+  }
+  assert.equal(callCount, 4);
+  assert.equal(chunks.join(''), singleLineHugeJson);
+
+  // Verify boundary rejections and CLI --char-offset / --max-chars
+  assert.throws(
+    () => readAttachment(dbPath, { attachment_id: jsonAtt.id, max_chars: 100 }),
+    err => err instanceof BridgeError && err.code === 'INVALID_ARGS'
+  );
+  assert.throws(
+    () => readAttachment(dbPath, { attachment_id: jsonAtt.id, max_chars: 300_000 }),
+    err => err instanceof BridgeError && err.code === 'INVALID_ARGS'
+  );
+  assert.throws(
+    () => readAttachment(dbPath, { attachment_id: jsonAtt.id, char_offset: -1 }),
+    err => err instanceof BridgeError && err.code === 'INVALID_ARGS'
+  );
+
+  const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+  const cliSlice = spawnSync(
+    process.execPath,
+    [
+      join(repoRoot, 'scripts', 'bridge.mjs'),
+      'read-attachment',
+      jsonAtt.id,
+      '--db', dbPath,
+      '--char-offset', '63999',
+      '--max-chars', '512'
+    ],
+    {
+      env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+      encoding: 'utf8',
+      windowsHide: true
+    }
+  );
+  assert.equal(cliSlice.status, 0, cliSlice.stderr);
+  const cliParsed = JSON.parse(cliSlice.stdout.trim());
+  assert.ok(cliParsed.content.startsWith('🚀'));
+  assert.equal(cliParsed.returned_chars, 512);
+  assert.equal(cliParsed.line_truncated, true);
 }));

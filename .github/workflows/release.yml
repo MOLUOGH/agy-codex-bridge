@@ -224,14 +224,36 @@ jobs:
                 }
                 if (eventName === "push" && fullRef.startsWith("refs/tags/v") && hasAllAssets && digestsMatch) {
                   console.log(`Release ${tag} was already published (e.g. from Draft publish) with all verified assets (${published.html_url || published.id}); skipping duplicate attestation and upload.`);
-                  fs.appendFileSync(process.env.GITHUB_OUTPUT, "skip_existing_published=true\ndraft_ids=\n");
+                  fs.appendFileSync(process.env.GITHUB_OUTPUT, "skip_existing_published=true\ndraft_ids=\nprev_stable_tag=\n");
                   process.exit(0);
                 }
                 console.error(`Release ${tag} is already published (${published.html_url || published.id}); refusing to overwrite published release assets or revert to draft.`);
                 process.exit(1);
               }
+              const parseStableTuple = rawTag => {
+                const m = /^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/.exec(String(rawTag || "").trim());
+                return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null;
+              };
+              const cmpTuple = (a, b) => (a[0] - b[0]) || (a[1] - b[1]) || (a[2] - b[2]);
+              const currentStable = parseStableTuple(tag);
+              let prevStableTag = "";
+              let bestTuple = null;
+              if (currentStable) {
+                for (const rel of list) {
+                  if (!rel || rel.draft || rel.prerelease) continue;
+                  const cand = parseStableTuple(rel.tag_name);
+                  if (!cand || cmpTuple(cand, currentStable) >= 0) continue;
+                  if (!bestTuple || cmpTuple(cand, bestTuple) > 0) {
+                    bestTuple = cand;
+                    prevStableTag = String(rel.tag_name).trim();
+                  }
+                }
+              }
               const draftIds = matches.filter(d => d.draft && d.id).map(d => String(d.id)).join(",");
-              fs.appendFileSync(process.env.GITHUB_OUTPUT, `skip_existing_published=false\ndraft_ids=${draftIds}\n`);
+              fs.appendFileSync(
+                process.env.GITHUB_OUTPUT,
+                `skip_existing_published=false\ndraft_ids=${draftIds}\nprev_stable_tag=${prevStableTag}\n`
+              );
             '
 
       - name: Generate SLSA build provenance attestation
@@ -255,6 +277,7 @@ jobs:
           TARGET_SHA: ${{ steps.resolve_tag.outputs.target_sha }}
           HAS_REMOTE_TAG: ${{ steps.resolve_tag.outputs.has_remote_tag }}
           DRAFT_IDS: ${{ steps.check_existing.outputs.draft_ids }}
+          PREV_STABLE_TAG: ${{ steps.check_existing.outputs.prev_stable_tag }}
         run: |
           set -euo pipefail
           ASSETS=(
@@ -289,13 +312,20 @@ jobs:
             --target "$TARGET_SHA"
             --title "Agy Codex Bridge ${RELEASE_TAG}"
           )
+          GEN_NOTES_ARGS=(-f tag_name="$RELEASE_TAG" -f target_commitish="$TARGET_SHA")
+          if [[ "$IS_PRERELEASE" != "true" && -n "${PREV_STABLE_TAG:-}" ]]; then
+            GEN_NOTES_ARGS+=(-f previous_tag_name="$PREV_STABLE_TAG")
+          fi
           if [[ -s "$NOTES_FILE" ]]; then
-            if GEN_NOTES="$(gh api --method POST "repos/${GITHUB_REPOSITORY}/releases/generate-notes" -f tag_name="$RELEASE_TAG" -f target_commitish="$TARGET_SHA" --jq .body 2>/dev/null)" && [[ -n "${GEN_NOTES// }" ]]; then
+            if GEN_NOTES="$(gh api --method POST "repos/${GITHUB_REPOSITORY}/releases/generate-notes" "${GEN_NOTES_ARGS[@]}" --jq .body 2>/dev/null)" && [[ -n "${GEN_NOTES// }" ]]; then
               printf '\n---\n\n%s\n' "$GEN_NOTES" >> "$NOTES_FILE"
             fi
             CREATE_FLAGS+=(--notes-file "$NOTES_FILE")
           else
             CREATE_FLAGS+=(--generate-notes)
+            if [[ "$IS_PRERELEASE" != "true" && -n "${PREV_STABLE_TAG:-}" ]]; then
+              CREATE_FLAGS+=(--notes-start-tag "$PREV_STABLE_TAG")
+            fi
           fi
           if [[ "$HAS_REMOTE_TAG" == "true" ]]; then
             CREATE_FLAGS+=(--verify-tag)
