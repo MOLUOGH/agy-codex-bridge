@@ -321,7 +321,7 @@ try {
   if ($selected.Electron) { $psi.EnvironmentVariables['ELECTRON_RUN_AS_NODE'] = '1' }
   $psi.EnvironmentVariables['NODE_NO_WARNINGS'] = '1'
   $psi.EnvironmentVariables['NODE_USE_ENV_PROXY'] = '0'
-  $psi.EnvironmentVariables['AGY_ORIG_CWD'] = if ($env:AGY_ORIG_CWD) { [string]$env:AGY_ORIG_CWD } else { [string]$origCwd }
+  $psi.EnvironmentVariables['AGY_ORIG_CWD'] = [string]$origCwd
 
   $isBatchRuntime = ([string]$selected.Path -match '\.(?:cmd|bat)$')
   if ($isBatchRuntime) {

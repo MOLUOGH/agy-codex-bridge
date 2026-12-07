@@ -14,7 +14,7 @@ function withTempDir(fn) {
   const dir = mkdtempSync(join(tmpdir(), 'agy-bridge-mcp-test-'));
   return Promise.resolve()
     .then(() => fn(dir))
-    .finally(() => rmSync(dir, { recursive: true, force: true }));
+    .finally(() => rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
 }
 
 test('mcp: role isolation, schema argument validation, report_progress, timeout_seconds, and end-to-end tool calls', () => withTempDir(async dir => {

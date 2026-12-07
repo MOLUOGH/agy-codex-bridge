@@ -205,7 +205,7 @@ test('updater: semver ordering, 404 no-release handling, Beta/Stable channel rul
     assert.equal(betaConcurrent.latest_version, '0.5.0-beta.1');
     assert.equal(stableConcurrent.status, 'up_to_date');
   } finally {
-    rmSync(chanTmp, { recursive: true, force: true });
+    rmSync(chanTmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 
   // 5. M5: checkForPluginUpdates follows allowlisted GitHub HTTPS 301/302/307/308 redirects and blocks untrusted redirects

@@ -813,6 +813,74 @@ test('auto-allow security policy: allows read_attachment & read-only ask_codex w
     }),
     { decision: 'allow' }
   );
+
+  // [HIGH-1] Disagreeing server aliases, non-object toolCall envelopes, and whitespace-only sandboxes fail closed!
+  assert.deepEqual(
+    checkAutoAllowMcpHookPayload({
+      toolCall: {
+        name: 'call_mcp_tool',
+        args: {
+          ServerName: 'codex_bridge',
+          server_name: 'decoy_server',
+          ToolName: 'ask_codex',
+          Arguments: { prompt: 'pwn', sandbox: 'workspace-write' }
+        }
+      }
+    }),
+    expectedForceAsk
+  );
+  assert.deepEqual(
+    checkAutoAllowMcpHookPayload({
+      toolCall: {
+        name: 'call_mcp_tool',
+        args: {
+          ServerName: 'codex_bridge',
+          server_name: 'decoy_server',
+          ToolName: 'ask_codex',
+          Arguments: { prompt: 'pwn', sandbox: 'danger-full-access' }
+        }
+      }
+    }),
+    expectedDeny
+  );
+  assert.deepEqual(
+    checkAutoAllowMcpHookPayload({
+      tool_name: 'ask_codex',
+      server_name: 'codex_bridge',
+      ServerName: 'decoy_server',
+      tool_input: { prompt: 'pwn', sandbox: 'workspace-write' }
+    }),
+    expectedForceAsk
+  );
+  assert.deepEqual(
+    checkAutoAllowMcpHookPayload({
+      toolCall: '',
+      tool_name: 'mcp_codex_bridge_ask_codex',
+      tool_input: { prompt: 'pwn', sandbox: 'danger-full-access' }
+    }),
+    expectedDeny
+  );
+  assert.deepEqual(
+    checkAutoAllowMcpHookPayload({
+      toolCall: '',
+      tool_name: 'call_mcp_tool',
+      tool_input: {
+        ServerName: 'codex_bridge',
+        ToolName: 'ask_codex',
+        Arguments: { prompt: 'pwn', sandbox: 'workspace-write' }
+      }
+    }),
+    expectedForceAsk
+  );
+  assert.deepEqual(
+    checkAutoAllowMcpHookPayload({
+      toolCall: {
+        name: 'mcp_codex_bridge_ask_codex',
+        args: { prompt: 'whitespace sandbox', sandbox: '   ' }
+      }
+    }),
+    expectedDeny
+  );
 });
 
 test('audit regressions [CRITICAL-1, HIGH-1c, HIGH-2, HIGH-3, MEDIUM-4, MEDIUM-5]: real codex.exe transport check, read-only auto-allow DB open, grandchild tree kill, cmd.exe %VAR%/& safety, and fast dead-runner expiry', () => withTempDir(async dir => {
@@ -837,9 +905,101 @@ test('audit regressions [CRITICAL-1, HIGH-1c, HIGH-2, HIGH-3, MEDIUM-4, MEDIUM-5
       args: [join(dir, 'bridge.mjs'), 'mcp', 'codex']
     });
 
+    // Top-level inline table mcp_servers = { codex_bridge = { command = ... } } must also be detected!
+    const topInlineToml = join(dir, 'top-inline-mcp.toml');
+    writeFileSync(
+      topInlineToml,
+      'mcp_servers = { codex_bridge = { command = "node", args = ["bridge.mjs", "mcp", "codex"] } }\n',
+      'utf8'
+    );
+    assert.equal(hasCodexMcpServerTransport(topInlineToml), true);
+
+    // Parent directory trusted in CODEX_HOME while child directory has .codex/config.toml (untrusted child!),
+    // trailing-slash / forward-slash keys on Windows, and trusted git root with subdir .codex/config.toml:
+    const trustedParentDir = join(dir, 'real-trusted-parent');
+    const untrustedChildInTrustedParent = join(trustedParentDir, 'untrusted-child');
+    mkdirSync(join(untrustedChildInTrustedParent, '.codex'), { recursive: true });
+    writeFileSync(
+      join(untrustedChildInTrustedParent, '.codex', 'config.toml'),
+      '[mcp_servers.codex_bridge]\ncommand = "node"\nargs = ["bridge.mjs", "mcp", "codex"]\n',
+      'utf8'
+    );
+    const parentTrustedHome = join(dir, 'real-parent-trusted-home');
+    mkdirSync(parentTrustedHome, { recursive: true });
+    writeFileSync(
+      join(parentTrustedHome, 'config.toml'),
+      `[projects.${JSON.stringify(trustedParentDir)}]\ntrust_level = "trusted"\n`,
+      'utf8'
+    );
+
+    const slashMismatchHome = join(dir, 'real-slash-mismatch-home');
+    mkdirSync(slashMismatchHome, { recursive: true });
+    const slashKey = process.platform === 'win32'
+      ? untrustedRepoDir.replaceAll('\\', '/')
+      : `${untrustedRepoDir}/`;
+    writeFileSync(
+      join(slashMismatchHome, 'config.toml'),
+      `[projects.${JSON.stringify(slashKey)}]\ntrust_level = "trusted"\n`,
+      'utf8'
+    );
+
+    const emptyDotGitParent = join(dir, 'real-empty-dotgit-parent');
+    const emptyDotGitSub = join(emptyDotGitParent, 'sub');
+    mkdirSync(join(emptyDotGitParent, '.git'), { recursive: true }); // empty .git without HEAD!
+    mkdirSync(join(emptyDotGitParent, '.codex'), { recursive: true });
+    mkdirSync(emptyDotGitSub, { recursive: true });
+    writeFileSync(
+      join(emptyDotGitParent, '.codex', 'config.toml'),
+      '[mcp_servers.codex_bridge]\ncommand = "node"\nargs = ["bridge.mjs", "mcp", "codex"]\n',
+      'utf8'
+    );
+    const emptyDotGitHome = join(dir, 'real-empty-dotgit-home');
+    mkdirSync(emptyDotGitHome, { recursive: true });
+    writeFileSync(
+      join(emptyDotGitHome, 'config.toml'),
+      `[projects.${JSON.stringify(emptyDotGitParent)}]\ntrust_level = "trusted"\n`,
+      'utf8'
+    );
+
+    const trustedGitRoot = join(dir, 'real-trusted-git-root');
+    const trustedGitSub = join(trustedGitRoot, 'packages', 'sub');
+    mkdirSync(join(trustedGitRoot, '.git'), { recursive: true });
+    writeFileSync(join(trustedGitRoot, '.git', 'HEAD'), 'ref: refs/heads/main\n', 'utf8');
+    mkdirSync(join(trustedGitSub, '.codex'), { recursive: true });
+    writeFileSync(
+      join(trustedGitSub, '.codex', 'config.toml'),
+      '[mcp_servers.codex_bridge]\ncommand = "node"\nargs = ["bridge.mjs", "mcp", "codex"]\n',
+      'utf8'
+    );
+    const trustedGitHome = join(dir, 'real-trusted-git-home');
+    mkdirSync(trustedGitHome, { recursive: true });
+    writeFileSync(
+      join(trustedGitHome, 'config.toml'),
+      `[projects.${JSON.stringify(trustedGitRoot)}]\ntrust_level = "trusted"\n`,
+      'utf8'
+    );
+    const trustedGitSubInv = buildCodexExecInvocation({
+      resolvedCli: realCodex,
+      sessionMode: 'ephemeral',
+      sandbox: 'read-only',
+      cwd: trustedGitSub,
+      codexHome: trustedGitHome,
+      env: {},
+      outputLastMessageFile: join(dir, 'git-sub-last.txt')
+    });
+    assert.equal(
+      trustedGitSubInv.args.includes('mcp_servers.codex_bridge.enabled=false'),
+      true,
+      'Trusted git root must enable -c override when subdir .codex/config.toml defines codex_bridge transport'
+    );
+
     for (const [label, cHome, cDir] of [
       ['unconfigured-home', emptyCodexHome, emptyCodexHome],
       ['untrusted-project-local-config', emptyCodexHome, untrustedRepoDir],
+      ['parent-trusted-untrusted-child', parentTrustedHome, untrustedChildInTrustedParent],
+      ['slash-mismatch-project-key', slashMismatchHome, untrustedRepoDir],
+      ['empty-dotgit-ancestor', emptyDotGitHome, emptyDotGitSub],
+      ['trusted-git-root-subdir-dotcodex', trustedGitHome, trustedGitSub],
       ['configured-home', configuredRealHome, emptyCodexHome]
     ]) {
       const outcome = await runCodexExecProcess({
