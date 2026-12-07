@@ -419,6 +419,10 @@ function buildMiniDomHarness({
   }
   headerLangSel.value = 'auto';
   registerId('header-refresh-btn', 'button', true);
+  registerId('update-available-banner', 'div', true);
+  registerId('update-banner-text', 'span');
+  registerId('update-banner-action-btn', 'button');
+  registerId('update-banner-dismiss-btn', 'button');
   registerId('ping-result-panel', 'div', true);
   registerId('ping-panel-title', 'span');
   registerId('ping-overall-pill', 'span');
@@ -569,10 +573,14 @@ function buildMiniDomHarness({
   registerId('update-status-text', 'span');
   registerId('install-update-btn', 'button', true);
   registerId('check-updates-btn', 'button');
+  registerId('update-inline-alert', 'div', true);
+  registerId('update-inline-alert-text', 'span');
+  registerId('queue-idle-update-btn', 'button', true);
+  registerId('cancel-queued-update-btn', 'button', true);
   registerId('update-notes-box', 'div', true);
   registerId('update-notes-header', 'span');
   registerId('update-release-link', 'a');
-  registerId('update-notes-text', 'pre');
+  registerId('update-notes-text', 'div');
   const chanSel = registerId('update-channel-select', 'select');
   for (const v of ['stable', 'beta']) {
     const opt = new FakeElement('option');
@@ -2264,5 +2272,124 @@ test('sidecar-ui v0.5.0: bilingual auto/zh-CN/en switching, POST /api/ping 4-hop
     assert.ok(docJson.checks.some(c => c.id === 'node_runtime'));
   } finally {
     await asyncDocUi.close();
+  }
+}));
+
+test('sidecar-ui v0.5.0-beta.2: fixed toast, safe Markdown release notes, top update banner, and one-shot queue-idle update when busy', () => withTempDir(async dir => {
+  const dbPath = join(dir, 'bridge.sqlite3');
+  initializeStore(dbPath);
+  recordSidecarHeartbeat(dbPath);
+  bindConversationDirect(dbPath, CONV_DEFAULT);
+
+  // Put 1 task in 'sent' (running) and 1 task in 'queued'
+  const runningTask = await sendTask(dbPath, { prompt: 'Running experiment', title: 'EXP-1' });
+  claimNextQueuedTask(dbPath);
+  finalizeTaskDelivery(dbPath, runningTask.task_id, { status: 'sent', error: null });
+  await sendTask(dbPath, { prompt: 'Queued follow-up', title: 'EXP-2' });
+
+  let queuedIdleVer = null;
+  let installedVer = null;
+  const mockUpdateState = () => ({
+    status: installedVer ? 'up_to_date' : 'available',
+    channel: 'beta',
+    current_version: installedVer || '0.5.0-beta.1',
+    latest_version: '0.5.0-beta.2',
+    prerelease: true,
+    can_install: !installedVer,
+    same_major: true,
+    release_url: 'https://github.com/MOLUOGH/agy-codex-bridge/releases/tag/v0.5.0-beta.2',
+    notes: '### 简体中文\n- **单次预约更新** (`queue-idle`): 无需二次点击，查看 [Release](https://github.com/MOLUOGH/agy-codex-bridge/releases)',
+    queued_for_idle_version: queuedIdleVer,
+    message: installedVer ? '已更新至 v0.5.0-beta.2' : '发现新版本 v0.5.0-beta.2'
+  });
+
+  const ui = await startBridgeWebUi({
+    dbPath,
+    port: 0,
+    token: UI_TOKEN,
+    version: '0.5.0-beta.1',
+    env: { AGY_CODEX_BRIDGE_TEST_EPHEMERAL_PORT: '1' },
+    updateManager: {
+      getCachedStatus: () => mockUpdateState(),
+      checkNow: async () => mockUpdateState(),
+      installUpdate: async ({ expectedVersion, requireIdle }) => {
+        const qc = getStatus(dbPath).queue_counts;
+        if (requireIdle && (qc.sending + qc.sent + qc.queued) > 0) {
+          const err = new Error('busy');
+          err.code = 'UPDATE_BUSY';
+          throw err;
+        }
+        installedVer = expectedVersion;
+        queuedIdleVer = null;
+        return { installed: true, version: expectedVersion };
+      },
+      queueInstallWhenIdle: async ({ expectedVersion }) => {
+        queuedIdleVer = expectedVersion || '0.5.0-beta.2';
+        return { installed: false, queued: true, queued_for_idle_version: queuedIdleVer };
+      },
+      cancelQueuedInstall: () => {
+        queuedIdleVer = null;
+        return { queued: false, queued_for_idle_version: null };
+      }
+    }
+  });
+
+  try {
+    const base = `http://127.0.0.1:${ui.port}`;
+    const sidebarHtml = await (await fetch(`${base}/sidebar`)).text();
+    assert.match(sidebarHtml, /\.ptmod-codex-bridge-toast\s*\{\s*position:\s*fixed;/);
+
+    const dom = buildMiniDomHarness({
+      html: sidebarHtml,
+      base,
+      token: UI_TOKEN
+    });
+    await dom.flush();
+
+    // 1. Top update banner appears automatically on Console tab when update is cached/auto-detected!
+    assert.equal(dom.elementsById.get('update-available-banner').hidden, false);
+    assert.match(dom.elementsById.get('update-banner-text').textContent, /0\.5\.0-beta\.2/);
+    assert.equal(dom.elementsById.get('settings-update-dot').hidden, false);
+
+    // Clicking '查看并更新' on top banner switches to Settings tab and hides the Console banner
+    await dom.elementsById.get('update-banner-action-btn').click();
+    await dom.flush();
+    assert.equal(dom.elementsById.get('settings-view').hidden, false);
+    assert.equal(dom.elementsById.get('update-available-banner').hidden, true);
+
+    // 2. Release notes render via safe DOM Markdown (headings, bold, inline code, verified GitHub link — zero innerHTML)
+    const notesEl = dom.elementsById.get('update-notes-text');
+    assert.ok(notesEl.children.length >= 2, 'Expected structured DOM children in update-notes-text');
+    assert.equal(notesEl.children[0].className, 'ptmod-codex-bridge-md-h');
+    const liBody = notesEl.children[1].children[1];
+    assert.ok(liBody.children.some(c => c.tagName === 'STRONG' && c.textContent === '单次预约更新'));
+    assert.ok(liBody.children.some(c => c.tagName === 'CODE' && c.textContent === 'queue-idle'));
+    assert.ok(liBody.children.some(c => c.tagName === 'A' && c.href.startsWith('https://github.com/')));
+
+    // 3. Clicking '立即更新' while 1 running + 1 queued surfaces enriched counts in fixed toast AND inline alert + one-shot queue button!
+    await dom.elementsById.get('install-update-btn').click();
+    await dom.flush();
+    assert.equal(dom.elementsById.get('feedback-toast').hidden, false);
+    assert.equal(dom.elementsById.get('feedback-toast').getAttribute('data-tone'), 'error');
+    assert.match(dom.elementsById.get('feedback-toast').textContent, /1 个执行中.*1 个排队中/);
+    assert.equal(dom.elementsById.get('update-inline-alert').hidden, false);
+    assert.match(dom.elementsById.get('update-inline-alert-text').textContent, /1 个执行中.*1 个排队中/);
+    assert.equal(dom.elementsById.get('queue-idle-update-btn').hidden, false);
+
+    // 4. Clicking '⏱ 任务完成后自动更新本次版本' schedules one-shot idle update WITHOUT modifying global auto_install_updates!
+    await dom.elementsById.get('queue-idle-update-btn').click();
+    await dom.flush();
+    assert.equal(queuedIdleVer, '0.5.0-beta.2');
+    assert.equal(getBridgeSettings(dbPath).auto_install_updates, false, 'Must NOT permanently alter global auto_install_updates');
+    assert.match(dom.elementsById.get('update-inline-alert-text').textContent, /已预约单次更新.*0\.5\.0-beta\.2/);
+    assert.equal(dom.elementsById.get('cancel-queued-update-btn').hidden, false);
+
+    // 5. Clicking '取消预约' cancels cleanly
+    await dom.elementsById.get('cancel-queued-update-btn').click();
+    await dom.flush();
+    assert.equal(queuedIdleVer, null);
+    assert.equal(dom.elementsById.get('update-inline-alert').hidden, true);
+  } finally {
+    await ui.close();
   }
 }));

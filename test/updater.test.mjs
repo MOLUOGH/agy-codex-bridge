@@ -255,9 +255,10 @@ test('updater: release bundle pack/unpack, build-release CLI, and tamper/path-tr
   assert.equal(isSafeBundlePath('CON.mjs'), false);
   assert.equal(isSafeBundlePath('scripts/trailing.'), false);
 
+  const repoPkgVer = JSON.parse(readFileSync(join(SOURCE_DIR, 'package.json'), 'utf8')).version;
   const bundle = collectReleaseBundle(SOURCE_DIR);
   assert.equal(bundle.id, 'agy-codex-bridge');
-  assert.equal(bundle.version, '0.5.0-beta.1');
+  assert.equal(bundle.version, repoPkgVer);
   assert.equal(bundle.files.some(f => f.path.startsWith('docs/images/')), false);
   // [LOW-3] Verify deterministic UTF-16 code-unit sort (NOT locale-dependent localeCompare where 'assets/' precedes 'CHANGELOG.md')
   for (let i = 1; i < bundle.files.length; i++) {
@@ -268,14 +269,14 @@ test('updater: release bundle pack/unpack, build-release CLI, and tamper/path-tr
   }
 
   const { bytes: gz } = encodeReleaseBundle(bundle);
-  const decoded = decodeReleaseBundle(gz, '0.5.0-beta.1');
+  const decoded = decodeReleaseBundle(gz, repoPkgVer);
   assert.equal(decoded.files.length, bundle.files.length);
 
   // Tampered file content -> SHA-256 mismatch rejected
   const tampered = structuredClone(bundle);
   tampered.files[0].data = Buffer.from('tampered payload', 'utf8').toString('base64');
   const tamperedGz = gzipSync(Buffer.from(JSON.stringify(tampered), 'utf8'));
-  assert.throws(() => decodeReleaseBundle(tamperedGz, '0.5.0-beta.1'), /SHA-256 校验失败|checksum mismatch/i);
+  assert.throws(() => decodeReleaseBundle(tamperedGz, repoPkgVer), /SHA-256 校验失败|checksum mismatch/i);
 
   // Unsafe path traversal -> rejected
   const traversal = structuredClone(bundle);
@@ -285,7 +286,7 @@ test('updater: release bundle pack/unpack, build-release CLI, and tamper/path-tr
     data: Buffer.from('x').toString('base64')
   });
   const traversalGz = gzipSync(Buffer.from(JSON.stringify(traversal), 'utf8'));
-  assert.throws(() => decodeReleaseBundle(traversalGz, '0.5.0-beta.1'), /文件路径或编码无效|Unsafe bundle path/i);
+  assert.throws(() => decodeReleaseBundle(traversalGz, repoPkgVer), /文件路径或编码无效|Unsafe bundle path/i);
 
   // CLI build-release.mjs produces deterministic .bundle.gz + .sha256
   const distDir = join(dir, 'dist');
@@ -521,8 +522,9 @@ test('updater & settings e2e: runtime settings, idle guard, SHA-256 verification
     () => mgr.installUpdate({ expectedVersion: '0.4.1', requireIdle: true }),
     err => err?.code === 'CHECKSUM_MISMATCH'
   );
+  const repoPkgVerForInitial = JSON.parse(readFileSync(join(SOURCE_DIR, 'package.json'), 'utf8')).version;
   const stillInitial = JSON.parse(readFileSync(join(initialInstall.installDir, 'package.json'), 'utf8'));
-  assert.equal(stillInitial.version, '0.5.0-beta.1');
+  assert.equal(stillInitial.version, repoPkgVerForInitial);
 
   // Valid SHA-256 download -> installs v0.4.1, preserves DB, and schedules Sidecar hot-reload!
   serveCorruptBytes = false;
@@ -816,3 +818,68 @@ test('updater HTTP CONNECT proxy (M5): verifies Proxy-Authorization, TLS tunneli
     await new Promise(r => targetServer.close(r));
   }
 });
+
+test('updater v0.5.0-beta.2: queueInstallWhenIdle schedules one-shot install while busy, supports cancel, and auto-installs once idle', () => withTempDir(async dir => {
+  const dataDir = join(dir, 'data');
+  mkdirSync(dataDir, { recursive: true });
+  let busy = true;
+  let installedTarget = null;
+
+  const baseBundle = collectReleaseBundle(SOURCE_DIR);
+  baseBundle.version = '0.5.0-beta.2';
+  const encoded = encodeReleaseBundle(baseBundle);
+
+  const mgr = createPluginUpdateManager({
+    dataDir,
+    getCurrentVersion: () => '0.5.0-beta.1',
+    getSettings: () => ({ update_channel: 'beta', auto_check_updates: true, auto_install_updates: false }),
+    isIdleFn: () => !busy,
+    installFn: async ({ sourceDir }) => {
+      const pkg = JSON.parse(readFileSync(join(sourceDir, 'package.json'), 'utf8'));
+      installedTarget = pkg.version || '0.5.0-beta.2';
+    },
+    fetcher: async url => {
+      if (url.includes('/releases?')) {
+        const body = JSON.stringify([{
+          tag_name: 'v0.5.0-beta.2',
+          draft: false,
+          prerelease: true,
+          html_url: 'https://github.com/MOLUOGH/agy-codex-bridge/releases/tag/v0.5.0-beta.2',
+          body: '### Beta 2',
+          assets: [
+            {
+              name: encoded.fileName,
+              browser_download_url: `https://github.com/MOLUOGH/agy-codex-bridge/releases/download/v0.5.0-beta.2/${encoded.fileName}`,
+              digest: `sha256:${encoded.sha256}`
+            }
+          ]
+        }]);
+        return { ok: true, status: 200, headers: {}, text: async () => body, bytes: Buffer.from(body) };
+      }
+      return { ok: true, status: 200, headers: {}, bytes: encoded.bytes };
+    }
+  });
+
+  const loop = mgr.startAutoUpdateLoop({ tickMs: 60_000 });
+  try {
+    await mgr.checkNow({ force: true });
+    const q1 = await mgr.queueInstallWhenIdle({ expectedVersion: '0.5.0-beta.2' });
+    assert.equal(q1.queued, true);
+    assert.equal(mgr.getCachedStatus().queued_for_idle_version, '0.5.0-beta.2');
+
+    // Cancel works cleanly
+    mgr.cancelQueuedInstall();
+    assert.equal(mgr.getCachedStatus().queued_for_idle_version, null);
+
+    // Re-queue, then flip busy -> false and verify watcher installs automatically within ~3.5s
+    await mgr.queueInstallWhenIdle({ expectedVersion: '0.5.0-beta.2' });
+    busy = false;
+    for (let i = 0; i < 25 && !installedTarget; i++) {
+      await new Promise(r => setTimeout(r, 200));
+    }
+    assert.ok(installedTarget, 'Expected queued idle update to auto-install once busy became false');
+    assert.equal(mgr.getCachedStatus().queued_for_idle_version, null);
+  } finally {
+    loop.stop();
+  }
+}));

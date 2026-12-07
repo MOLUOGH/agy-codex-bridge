@@ -1,7 +1,7 @@
 {
   "name": "agy-codex-bridge",
   "displayName": "Codex Bridge",
-  "version": "0.5.0-beta.1",
+  "version": "0.5.0-beta.2",
   "description": "Local screenless Codex / Claude Code <-> Antigravity bridge with bilingual Web UI, connectivity ping, symmetric ask_codex delegation, large-payload attachment offloading, multi-turn FIFO queueing, and notify_codex three-state notifications.",
   "logo": "assets/logo.svg",
   "homepage": "https://github.com/MOLUOGH/agy-codex-bridge#readme",

@@ -4,6 +4,28 @@ All notable changes to **Agy Codex Bridge** are documented in this file in both 
 
 ---
 
+## [0.5.0-beta.2]
+
+### 简体中文
+
+- **单次预约「任务完成后自动更新本次版本」（`POST /api/updates/queue-idle`）**：
+  - 当队列仍有执行中或排队中任务时点击「立即更新」，除了右下角固定悬浮提示外，按钮下方会直接展示当前执行/排队任务数量，并提供 **「⏱ 任务完成后自动更新本次版本」** 一键预约按钮（支持随时取消预约，任务清零后 3 秒内自动完成 SHA-256 校验与热重载，无需二次手动点击，也不改动全局自动更新开关）。
+- **更新说明安全 Markdown 排版渲染**：
+  - 基于纯 DOM 节点构建（零 `innerHTML`）将 GitHub Release Notes 中的标题、嵌套列表、加粗、行内代码胶囊与安全链接格式化展示，告别原始 Markdown 符号直出。
+- **新版本顶部提醒横条 + 固定右下角悬浮 Toast**：
+  - 后台自动检测或手动检测到新版本时，在控制台与右侧面板顶部展示可关闭的 `🎉 发现新版本` 快捷提醒条（支持一键跳转查看或安装），并将全局状态提示改为 `position: fixed` 右下角悬浮气泡，页面滚动到底部也清晰可见。
+
+### English
+
+- **One-Shot "Update Once Tasks Finish" Scheduling (`POST /api/updates/queue-idle`)**:
+  - Clicking **Install Update** while bridge tasks are active/queued now displays exact active/queued counts inline right below the button alongside a floating bottom-right toast, with a one-click **`⏱ Update Once Tasks Finish`** scheduler (cancellable anytime; automatically verifies SHA-256 and hot-reloads as soon as tasks finish without altering global auto-update preferences).
+- **Safe Rich Markdown Rendering for Release Notes**:
+  - Pure-DOM (`0` `innerHTML`) Markdown formatter rendering headings, nested bullet lists, bold labels, inline `code` pills, and verified GitHub links inside the update card.
+- **Top New-Version Notification Banner & Fixed Floating Toast**:
+  - Surfaces a dismissible top update banner across Console and Aux Pane whenever background or manual checks detect a new release, and anchors `#feedback-toast` as a fixed bottom-right floating notification visible at any scroll offset.
+
+---
+
 ## [0.5.0-beta.1]
 
 ### 简体中文
