@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import { EventEmitter } from 'node:events';
 import {
   chmodSync,
   copyFileSync,
@@ -1154,4 +1155,87 @@ test('doctor Connectivity Ping (runConnectivityPing & bridge.mjs ping): <3s read
   });
   assert.equal(pingBrokenClaude.overall, 'fail');
   assert.equal(pingBrokenClaude.hops[3].status, 'fail');
+
+  // 5. Non-ASCII Windows custom process/Registry discovery for agentapi + non-ASCII PATH codex.cmd discovery without codexCli override
+  const cjkAgyBinDir = join(dir, '中文软件_自定义盘', 'Antigravity', 'resources', 'bin');
+  mkdirSync(cjkAgyBinDir, { recursive: true });
+  const cjkLsExe = join(cjkAgyBinDir, 'language_server_windows_x64.exe');
+  writeFileSync(cjkLsExe, 'MZ', 'utf8');
+
+  const cjkNpmDir = join(dir, '中文用户_npm');
+  const cjkCodexPkgDir = join(cjkNpmDir, 'node_modules', '@openai', 'codex', 'bin');
+  mkdirSync(cjkCodexPkgDir, { recursive: true });
+  writeFileSync(join(cjkCodexPkgDir, 'codex.js'), 'console.log("codex-cli 0.175.0-cjk");\n', 'utf8');
+  writeFileSync(
+    join(cjkNpmDir, 'codex.cmd'),
+    '@ECHO off\r\n"%~dp0\\node_modules\\@openai\\codex\\bin\\codex.js" %*\r\n',
+    'utf8'
+  );
+
+  const makeMockChild = (code, stdoutText = '') => {
+    const child = new EventEmitter();
+    child.stdout = new EventEmitter();
+    child.stderr = new EventEmitter();
+    child.kill = () => {};
+    setImmediate(() => {
+      if (stdoutText) child.stdout.emit('data', Buffer.from(stdoutText, 'utf8'));
+      child.emit('close', code);
+    });
+    return child;
+  };
+  const customWinSpawnFn = (cmd, args, opts) => {
+    if (/powershell\.exe$/i.test(cmd)) {
+      return makeMockChild(0, `${cjkLsExe}\r\n`);
+    }
+    if (/where\.exe$/i.test(cmd)) {
+      // Simulate OEM/CP936 mojibake if where.exe were relied upon instead of UTF-16 PATH scan or fallback
+      return makeMockChild(0, `${join(cjkNpmDir, 'codex.cmd')}\r\n`);
+    }
+    if (/reg\.exe$/i.test(cmd)) {
+      return makeMockChild(1, '');
+    }
+    return spawn(cmd, args, opts);
+  };
+
+  const cjkPing = await runConnectivityPing({
+    home: join(dir, 'isolated-win-home'),
+    codexHome,
+    codexSqliteHome: codexHome,
+    dbPath: inst.dbPath,
+    claudeCli: null,
+    platform: 'win32',
+    execPath: 'C:\\Node\\node.exe',
+    spawnFn: customWinSpawnFn,
+    env: {
+      PATH: cjkNpmDir,
+      Path: cjkNpmDir,
+      LOCALAPPDATA: join(dir, 'empty-localappdata'),
+      APPDATA: join(dir, 'empty-appdata')
+    }
+  });
+  assert.equal(cjkPing.hops[1].id, 'agentapi');
+  assert.equal(cjkPing.hops[1].status, 'pass', JSON.stringify(cjkPing.hops[1]));
+  assert.match(cjkPing.hops[1].detail, /中文软件_自定义盘/);
+  assert.equal(cjkPing.hops[2].id, 'codex');
+  assert.equal(cjkPing.hops[2].status, 'pass', JSON.stringify(cjkPing.hops[2]));
+  assert.match(cjkPing.hops[2].summary, /0\.175\.0-cjk/);
+
+  // Also verify direct UTF-16 fs PATH scan on real spawn when codex.cmd lives in a non-ASCII Windows folder
+  if (process.platform === 'win32') {
+    const realWinCjkPing = await runConnectivityPing({
+      home,
+      codexHome,
+      codexSqliteHome: codexHome,
+      dbPath: inst.dbPath,
+      agentapi: mockAgentApi,
+      claudeCli: null,
+      env: {
+        PATH: cjkNpmDir,
+        Path: cjkNpmDir,
+        APPDATA: join(dir, 'empty-appdata')
+      }
+    });
+    assert.equal(realWinCjkPing.hops[2].status, 'pass', JSON.stringify(realWinCjkPing.hops[2]));
+    assert.match(realWinCjkPing.hops[2].summary, /0\.175\.0-cjk|codex/i);
+  }
 }));

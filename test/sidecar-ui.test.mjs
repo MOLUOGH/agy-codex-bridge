@@ -132,6 +132,8 @@ test('sidecar-ui: enforces token auth, serves safe HTML/preload, and supports bi
       assert.match(html, new RegExp(`<select[^>]*class="[^"]*ptmod-codex-bridge-select[^"]*"[^>]*id="${selId}"`));
     }
     assert.match(html, /\.ptmod-codex-bridge-wrap\s*\{[\s\S]*?box-sizing:\s*border-box;[\s\S]*?padding:\s*14px 16px;/);
+    assert.equal(html.includes('var(--foreground, #1f2328)'), false, 'Dark-mode root must not leave dark #1f2328 foreground fallbacks on #09090b background');
+    assert.equal(html.includes('var(--muted-foreground, #667085)'), false, 'Dark-mode root must use light muted-foreground fallbacks');
 
     // Verify slim Aux Pane #top-actions + '...' (#aux-more-menu) ordering:
     // Visible: [复制指令 · Codex] -> [Claude] -> [⋯]
@@ -363,8 +365,9 @@ function buildMiniDomHarness({
     }
     closest(selector) {
       let cur = this;
+      const upperTag = /^[a-zA-Z][a-zA-Z0-9-]*$/.test(selector) ? selector.toUpperCase() : '';
       while (cur) {
-        if (selector === 'button' && cur.tagName === 'BUTTON') return cur;
+        if (upperTag && cur.tagName === upperTag) return cur;
         if (selector.startsWith('#') && cur.id === selector.slice(1)) return cur;
         if (selector.startsWith('.') && cur.classList.contains(selector.slice(1))) return cur;
         cur = cur.parentElement;
@@ -659,6 +662,7 @@ function buildMiniDomHarness({
   assert.equal(scriptMatches.length, 1, 'Expected inline boot script');
   const scriptSource = scriptMatches[0][1];
 
+  let pollIntervalFn = null;
   const sandbox = {
     window: windowObj,
     document: documentObj,
@@ -674,7 +678,10 @@ function buildMiniDomHarness({
     fetch: (url, opts) => track(fetch(url.startsWith('http') ? url : `${base}${url}`, opts)),
     setTimeout: () => 1,
     clearTimeout: () => {},
-    setInterval: () => 1,
+    setInterval: fn => {
+      pollIntervalFn = fn;
+      return 1;
+    },
     clearInterval: () => {}
   };
 
@@ -692,8 +699,23 @@ function buildMiniDomHarness({
       await fn({ key, preventDefault() {}, stopPropagation() {} });
     }
   };
+  const tickPollInterval = async () => {
+    if (pollIntervalFn) {
+      await pollIntervalFn();
+      await flush();
+    }
+  };
 
-  return { elementsById, filterTabElements, windowObj, docListeners, dispatchDocClick, dispatchDocKeydown, flush };
+  return {
+    elementsById,
+    filterTabElements,
+    windowObj,
+    docListeners,
+    dispatchDocClick,
+    dispatchDocKeydown,
+    tickPollInterval,
+    flush
+  };
 }
 
 test('sidecar-ui scoping, pairing prompt, full-text expand, and clear history across Aux Pane & Global Sidebar', () => withTempDir(async dir => {
@@ -967,8 +989,27 @@ test('sidecar-ui scoping, pairing prompt, full-text expand, and clear history ac
     assert.equal(sidebarDom.elementsById.get('feedback-toast').textContent, '已复制完整会话 UUID');
     assert.equal(sidebarDom.elementsById.get('clear-session-filter-btn').hidden, true);
 
+    // Delegated click on row with target = child button must NOT toggle session filter
+    await altRow.dispatch('click', { target: altUuidBtn });
+    await sidebarDom.flush();
+    assert.equal(sidebarDom.elementsById.get('clear-session-filter-btn').hidden, true);
+
+    // Regression: arming #clear-history-btn on a filtered session MUST disarm automatically when clearing or switching session filter!
+    const convIdFilterRow = sidebarDom.elementsById.get('authorized-conv-list').children.find(r => r.dataset.conversationId === CONV_ID);
+    await convIdFilterRow.click();
+    await sidebarDom.flush();
+    assert.equal(sidebarDom.elementsById.get('clear-history-btn').textContent, '清理历史已完成记录 (1)');
+    await sidebarDom.elementsById.get('clear-history-btn').click();
+    assert.match(sidebarDom.elementsById.get('clear-history-btn').textContent, /再次点击确认清理 \(1\)/);
+
+    // Reset filter via '显示全部会话 ×' -> disarms confirmation and updates count to (4); single click only re-arms instead of deleting!
+    await sidebarDom.elementsById.get('clear-session-filter-btn').click();
+    await sidebarDom.flush();
+    assert.equal(sidebarDom.elementsById.get('clear-history-btn').textContent, '清理历史已完成记录 (4)');
+
     // Click-to-filter session row -> highlights row, shows '显示全部会话 ×', and filters task feed & counts to CONV_ACTIVE_ALT!
-    await altRow.click();
+    const freshAltRow = sidebarDom.elementsById.get('authorized-conv-list').children.find(r => r.dataset.conversationId === CONV_ACTIVE_ALT);
+    await freshAltRow.click();
     await sidebarDom.flush();
     const filteredAltRow = sidebarDom.elementsById.get('authorized-conv-list').children.find(r => r.dataset.conversationId === CONV_ACTIVE_ALT);
     assert.equal(filteredAltRow.dataset.selected, 'true');
@@ -977,6 +1018,37 @@ test('sidecar-ui scoping, pairing prompt, full-text expand, and clear history ac
     assert.equal(sidebarDom.elementsById.get('filter-tab-all').textContent, '全部 2');
     assert.equal(sidebarDom.elementsById.get('filter-tab-active').textContent, '排队/执行中 2');
     assert.equal(sidebarDom.elementsById.get('filter-tab-done').textContent, '已完成 0');
+
+    // Regression: 2-second background setInterval poll MUST preserve live inline <input> & open '⋯' menu DOM nodes without detaching focus!
+    await filteredAltRow.children[1].children[2].children[0].click(); // open '⋯'
+    const editNoteMenuBtn = filteredAltRow.children[1].children[2].children[1].children.find(b => b.dataset.testid === 'session-edit-note-btn');
+    await editNoteMenuBtn.click(); // open inline note <input>
+    const rowWithEditor = sidebarDom.elementsById.get('authorized-conv-list').children.find(r => r.dataset.conversationId === CONV_ACTIVE_ALT);
+    const liveNoteInput = rowWithEditor.children[0].children[2].children[0];
+    assert.equal(liveNoteInput.tagName, 'INPUT');
+    // Delegated click on row with target = inline <input> must NOT toggle session filter
+    await rowWithEditor.dispatch('click', { target: liveNoteInput });
+    assert.equal(sidebarDom.elementsById.get('clear-session-filter-btn').hidden, false);
+    await sidebarDom.tickPollInterval();
+    const rowAfterBgPoll = sidebarDom.elementsById.get('authorized-conv-list').children.find(r => r.dataset.conversationId === CONV_ACTIVE_ALT);
+    assert.equal(rowAfterBgPoll, rowWithEditor, 'Background 2s poll must not replace session row DOM while inline editor is open');
+    // Close inline editor via Cancel
+    await rowWithEditor.children[0].children[2].children[2].click();
+    await sidebarDom.flush();
+
+    // Overflow '⋯' menu near bottom viewport edge flips upward (bottom: calc(100% + 5px), top: auto)
+    const bottomRow = sidebarDom.elementsById.get('authorized-conv-list').children[0];
+    const bottomMoreBtn = bottomRow.children[1].children[2].children[0];
+    const bottomMoreMenu = bottomRow.children[1].children[2].children[1];
+    bottomMoreBtn._rect = { left: 320, right: 348, top: 620, bottom: 644, width: 28, height: 24 };
+    bottomMoreMenu._rect = { left: 172, right: 348, top: 649, bottom: 797, width: 176, height: 148 };
+    await bottomMoreBtn.click();
+    assert.equal(bottomMoreMenu.hidden, false);
+    assert.equal(bottomRow.getAttribute('data-menu-open'), 'true');
+    assert.equal(bottomMoreMenu.style.top, 'auto');
+    assert.equal(bottomMoreMenu.style.bottom, 'calc(100% + 5px)');
+    await sidebarDom.dispatchDocKeydown('Escape');
+    assert.equal(bottomRow.getAttribute('data-menu-open'), 'false');
 
     // Click '显示全部会话 ×' -> resets session filter back to all 4 sessions!
     await sidebarDom.elementsById.get('clear-session-filter-btn').click();
