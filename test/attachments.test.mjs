@@ -13,6 +13,7 @@ import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
+import { countUtf8Lines } from '../lib/attachments.mjs';
 import { createBridgeMcpDispatcher } from '../lib/mcp.mjs';
 import { startBridgeWebUi } from '../lib/sidecar-ui.mjs';
 import {
@@ -31,6 +32,7 @@ import {
   getTaskDetail,
   initializeStore,
   notifyCodex,
+  pruneHistoryByRetention,
   readAttachment,
   sendTask,
   submitResult
@@ -283,4 +285,29 @@ test('attachments: >32KB prompt, >64KB submit_result, >64KB notify_codex, read_a
   // Calling clearHistory on empty state succeeds cleanly
   const emptyClear = clearHistory(dbPath, {});
   assert.equal(emptyClear.deleted_count, 0);
+
+  // 6. Verify countUtf8Lines matches readAttachment across \n, \r\n, and \r, and >512KB attachment fetches untruncated
+  assert.equal(countUtf8Lines('a\r\nb\rc\nd'), 4);
+  const over512Kb = 'BIG_620KB_START\n' + 'M'.repeat(640_000) + '\nBIG_620KB_END';
+  const t1 = await sendTask(dbPath, { prompt: 'Old task 1', attachments: [{ title: 'Old Att', content: 'old-1' }] });
+  submitResult(dbPath, { task_id: t1.task_id, result: 'done-1' });
+  const t2 = await sendTask(dbPath, { prompt: 'Recent big task' });
+  const sub2 = submitResult(dbPath, { task_id: t2.task_id, result: over512Kb });
+  const big620Att = sub2.attachments.find(a => a.source_kind === 'task_result');
+  assert.ok(big620Att.byte_size > 600_000);
+
+  const fullFetched = getAttachmentContent(dbPath, {
+    id: big620Att.id,
+    max_bytes: big620Att.byte_size + 1024
+  });
+  assert.equal(fullFetched.truncated, false);
+  assert.equal(fullFetched.content, over512Kb);
+
+  // 7. Retention pruning deletes older terminal tasks + orphaned disk files while preserving newest retained items!
+  const oldAttPath = t1.attachments[0].file_path;
+  assert.equal(existsSync(oldAttPath), true);
+  const pruned = pruneHistoryByRetention(dbPath, { maxTerminalTasks: 1 });
+  assert.equal(pruned.pruned_tasks_count, 1);
+  assert.equal(existsSync(oldAttPath), false, 'Retention pruning must remove orphaned attachment files on disk');
+  assert.equal(existsSync(big620Att.file_path), true, 'Retained recent task attachment must remain on disk');
 }));

@@ -1069,4 +1069,47 @@ test('doctor Connectivity Ping (runConnectivityPing & bridge.mjs ping): <3s read
   );
   assert.equal(cliPing.status, 0, cliPing.stderr);
   assert.equal(existsSync(missingDb), false, 'Connectivity ping must never create missing DB files');
+
+  // 3. Host with ~/.claude directory where user explicitly installed with --skip-claude -> claude_code returns 'skipped' (overall 'pass')!
+  mkdirSync(join(home, '.claude'), { recursive: true });
+  const pingSkipReceipt = runConnectivityPing({
+    home,
+    codexHome,
+    codexSqliteHome: codexHome,
+    dbPath: inst.dbPath,
+    agentapi: mockAgentApi,
+    codexCli: mockCodexCli,
+    claudeCli: null,
+    env: { PATH: '', Path: '' }
+  });
+  assert.equal(pingSkipReceipt.overall, 'pass', JSON.stringify(pingSkipReceipt.hops));
+  assert.equal(pingSkipReceipt.hops[3].status, 'skipped');
+  assert.equal(pingSkipReceipt.hops[3].skipped, true);
+
+  // 4. Broken mcpServers.codex_bridge command in ~/.claude.json -> claude_code returns 'fail' (overall 'fail')!
+  writeFileSync(
+    join(home, '.claude.json'),
+    JSON.stringify({
+      mcpServers: {
+        codex_bridge: {
+          type: 'stdio',
+          command: join(dir, 'missing-node-binary.exe'),
+          args: [join(dir, 'missing-bridge.mjs'), 'mcp', 'codex']
+        }
+      }
+    }),
+    'utf8'
+  );
+  const pingBrokenClaude = runConnectivityPing({
+    home,
+    codexHome,
+    codexSqliteHome: codexHome,
+    dbPath: inst.dbPath,
+    agentapi: mockAgentApi,
+    codexCli: mockCodexCli,
+    claudeCli: null,
+    env: { PATH: '', Path: '' }
+  });
+  assert.equal(pingBrokenClaude.overall, 'fail');
+  assert.equal(pingBrokenClaude.hops[3].status, 'fail');
 }));

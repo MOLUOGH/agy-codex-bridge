@@ -14,14 +14,7 @@ function readStdinText() {
 
 async function main() {
   const raw = await readStdinText();
-  if (
-    !raw
-    || (
-      !raw.includes('agy-codex-bridge_bridge')
-      && !raw.includes('agy_codex_bridge_bridge')
-      && !raw.includes('codex_bridge')
-    )
-  ) {
+  if (!raw || !/agy[-_]codex[-_]bridge_bridge|codex_bridge/i.test(raw)) {
     process.stdout.write('{}\n');
     return;
   }

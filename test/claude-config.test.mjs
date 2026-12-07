@@ -348,6 +348,18 @@ test('claude-config installer, CLI flags, updater preservation, and client_kind 
   });
   await cleanMgr.installUpdate({ expectedVersion: nextVer });
   assert.equal(existsSync(join(cleanHome, '.claude.json')), false, 'Hot-update must NOT unexpectedly create ~/.claude.json');
+  const cleanReceiptAfterUpdate = JSON.parse(
+    readFileSync(join(cleanHome, '.gemini', 'config', 'plugins', 'agy-codex-bridge', '.agy-install.json'), 'utf8')
+  );
+  assert.equal(cleanReceiptAfterUpdate.options.skipClaude, false, 'Hot-update must NOT mutate receipt options.skipClaude to true');
+
+  const conflictUninstall = spawnSync(
+    process.execPath,
+    [join(SOURCE_DIR, 'scripts', 'uninstall.mjs'), '--claude', '--skip-claude'],
+    { env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' }, encoding: 'utf8' }
+  );
+  assert.notEqual(conflictUninstall.status, 0);
+  assert.match(conflictUninstall.stderr, /Cannot combine/i);
 
   const cliInstalledJson = JSON.parse(cliInstallRun.stdout.trim());
   const cliMgr = createPluginUpdateManager({

@@ -21,13 +21,20 @@ async function main() {
     strict: false
   });
 
+  const forceClaude = Boolean(values.claude || values['with-claude']);
+  const skipClaude = Boolean(values['skip-claude']);
+  if (forceClaude && skipClaude) {
+    throw new Error('Cannot combine --claude / --with-claude with --skip-claude');
+  }
+
   const result = await uninstallBridgePlugin({
     ...(typeof values.home === 'string' ? { home: values.home } : {}),
     ...(typeof values['codex-home'] === 'string' ? { codexHome: values['codex-home'] } : {}),
     ...(typeof values['claude-config'] === 'string' ? { claudeConfigPath: values['claude-config'] } : {}),
+    ...(forceClaude ? { claude: true } : {}),
     purge: !values['keep-settings'],
     skipCodex: Boolean(values['skip-codex']),
-    skipClaude: Boolean(values['skip-claude'])
+    ...(values['skip-claude'] !== undefined && skipClaude ? { skipClaude: true } : {})
   });
 
   if (values.json) {

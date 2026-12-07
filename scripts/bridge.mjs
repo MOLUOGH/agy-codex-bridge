@@ -300,6 +300,7 @@ async function main() {
       workspace: typeof values.workspace === 'string' ? values.workspace : undefined,
       ...(typeof values['codex-thread'] === 'string' ? { codex_thread_id: values['codex-thread'] } : {}),
       ...(typeof values.mode === 'string' ? { codex_delivery_mode: values.mode } : {}),
+      ...(typeof values.client === 'string' ? { client: values.client } : {}),
       ...baseStoreOptions
     }));
     return;
@@ -313,6 +314,7 @@ async function main() {
       workspace: typeof values.workspace === 'string' ? values.workspace : undefined,
       ...(typeof values['codex-thread'] === 'string' ? { codex_thread_id: values['codex-thread'] } : {}),
       ...(typeof values.mode === 'string' ? { codex_delivery_mode: values.mode } : {}),
+      ...(typeof values.client === 'string' ? { client: values.client } : {}),
       makeDefault: false,
       ...baseStoreOptions
     }));
@@ -326,9 +328,10 @@ async function main() {
     printJson(bindCodexChat(dbPath, {
       ...(typeof values.conversation === 'string' ? { conversation_id: values.conversation } : {}),
       ...(threadArg !== undefined ? { codex_thread_id: threadArg } : {}),
-      ...(typeof values.mode === 'string' ? { delivery_mode: values.mode } : {}),
+      ...(typeof values.mode === 'string' ? { codex_delivery_mode: undefined, delivery_mode: values.mode } : {}),
       ...(typeof values.title === 'string' ? { codex_title: values.title } : {}),
-      ...(typeof values.workspace === 'string' ? { codex_cwd: values.workspace } : {})
+      ...(typeof values.workspace === 'string' ? { codex_cwd: values.workspace } : {}),
+      ...(typeof values.client === 'string' ? { client: values.client } : {})
     }, baseStoreOptions));
     return;
   }

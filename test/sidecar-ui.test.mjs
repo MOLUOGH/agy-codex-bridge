@@ -454,6 +454,9 @@ function buildMiniDomHarness({
   registerId('onboard-s2-desc', 'p');
   registerId('onboard-s3-title', 'span');
   registerId('onboard-s3-desc', 'p');
+  registerId('onboard-actions', 'div', true);
+  registerId('onboard-copy-codex-btn', 'button');
+  registerId('onboard-copy-claude-btn', 'button');
   registerId('sidebar-sessions-section', 'section', initialSurface !== 'sidebar');
   registerId('sidebar-sessions-title', 'h2');
   const sessionsHelp = registerId('sessions-help-btn', 'button');
@@ -1609,9 +1612,9 @@ test('sidecar-ui v0.5.0: bilingual auto/zh-CN/en switching, POST /api/ping 4-hop
   bindConversationDirect(dbPath, CONV_DEFAULT);
   bindCodexChat(dbPath, { conversation_id: CONV_DEFAULT, delivery_mode: 'poll_only' });
 
-  // 1. Seed a >32KB prompt + >64KB result task (auto-offloaded attachments), a Claude Code task, a saved notification, and an ask_codex record
+  // 1. Seed a >32KB prompt + >600KB result task (auto-offloaded attachments), a Claude Code task, a saved notification, and ask_codex records
   const bigPrompt = 'PromptHeaderLine\n' + 'P'.repeat(34_000) + '\nPromptTailLine';
-  const bigResult = 'ResultHeaderLine\n' + 'R'.repeat(68_000) + '\nResultTailLine';
+  const bigResult = 'ResultHeaderLine\n' + 'R'.repeat(610_000) + '\nResultTailLine';
   const codexBigTask = await sendTask(dbPath, {
     prompt: bigPrompt,
     title: 'BIG-PAYLOAD-TASK',
@@ -1647,6 +1650,23 @@ test('sidecar-ui v0.5.0: bilingual auto/zh-CN/en switching, POST /api/ping 4-hop
       response: 'Mutex invariants verified.',
       codexSessionId: null,
       durationMs: 142
+    })
+  });
+
+  const unboundAsk = await askCodex(dbPath, {
+    prompt: 'Check unbound session ask visibility',
+    title: 'ASK-UNBOUND-1',
+    conversation_id: CONV_UNBOUND,
+    session_mode: 'ephemeral',
+    sandbox: 'read-only',
+    cwd: dir
+  }, {
+    execCodexFn: async () => ({
+      ok: true,
+      status: 'done',
+      response: 'Unbound ask visible.',
+      codexSessionId: null,
+      durationMs: 55
     })
   });
 
@@ -1733,11 +1753,11 @@ test('sidecar-ui v0.5.0: bilingual auto/zh-CN/en switching, POST /api/ping 4-hop
     assert.equal(auxHtml.includes('innerHTML'), false);
     assert.equal(sidebarHtml.includes('innerHTML'), false);
 
-    // 2. Verify GET /api/state alias exposes settings.ui_language, ask_counts, recent_asks, attachments, and client_kind
+    // Verify GET /api/state alias exposes settings.ui_language, ask_counts, recent_asks, attachments, and client_kind
     const stateJson = await (await fetch(`${base}/api/state`, { headers: authHeaders })).json();
     assert.equal(stateJson.settings.ui_language, 'auto');
-    assert.equal(stateJson.ask_counts.done, 1);
-    assert.equal(stateJson.recent_asks[0].ask_id, askDone.ask_id);
+    assert.equal(stateJson.ask_counts.done, 2);
+    assert.ok(stateJson.recent_asks.some(a => a.ask_id === askDone.ask_id));
 
     // 3. Verify GET /api/attachment rejects path traversal and serves verified content
     const badTraversal = await fetch(`${base}/api/attachment?id=../../package.json`, { headers: authHeaders });
@@ -1764,10 +1784,16 @@ test('sidecar-ui v0.5.0: bilingual auto/zh-CN/en switching, POST /api/ping 4-hop
     assert.equal(enSidebar.elementsById.get('notif-label-delivered').textContent, 'Delivered to Chat');
     assert.equal(enSidebar.elementsById.get('notif-label-processed').textContent, 'Processed by Codex');
     assert.equal(enSidebar.elementsById.get('notification-list').children[0].children[0].children[0].children[0].textContent, 'Saved');
+    const enNotifDeliveryNote = enSidebar.elementsById.get('notification-list').children[0].children.find(
+      c => c.className === 'ptmod-codex-bridge-task-sub'
+    );
+    assert.ok(enNotifDeliveryNote, 'Expected localized delivery note on notification card');
+    assert.match(enNotifDeliveryNote.textContent, /^Delivery note: .*Saved/);
+    assert.equal(/[\u4e00-\u9fff]/.test(enNotifDeliveryNote.textContent), false, 'English delivery note must contain zero Chinese text');
 
-    // Verify ask_codex card renders with Agy → Codex badge in Sidebar
+    // Verify ask_codex cards render with Agy → Codex badge in Sidebar
     const askCards = enSidebar.elementsById.get('ask-list').children;
-    assert.equal(askCards.length, 1);
+    assert.equal(askCards.length, 2);
     assert.equal(askCards[0].children[0].children[0].children[1].textContent, 'Agy → Codex');
 
     // Verify Claude Code vs Codex client_kind badges on task cards
@@ -1800,6 +1826,15 @@ test('sidecar-ui v0.5.0: bilingual auto/zh-CN/en switching, POST /api/ping 4-hop
     assert.ok(attPre, 'Expected full attachment content <pre> after clicking Load Full Content');
     assert.equal(attPre.textContent, bigPrompt);
 
+    // Click Copy Full Content on >600KB result attachment -> fetches untruncated >512KB content!
+    const resultAttCard = refreshedBig.children.find(c => c.dataset.testid === 'task-detail-box')
+      .children.find(c => c.dataset.testid === 'attachment-list-block').children[1].children[1];
+    const copyFullResultBtn = resultAttCard.children[0].children[1].children[1];
+    assert.equal(copyFullResultBtn.textContent, 'Copy Full Content');
+    await copyFullResultBtn.click();
+    await enSidebar.flush();
+    assert.equal(clipboardItems[clipboardItems.length - 1], bigResult);
+
     // 6. Click One-Click Connectivity Ping in Sidebar -> calls POST /api/ping and renders 4 hops (claude_code = Skipped, overall = PASS)!
     await enSidebar.elementsById.get('header-ping-btn').click();
     await enSidebar.flush();
@@ -1824,12 +1859,31 @@ test('sidecar-ui v0.5.0: bilingual auto/zh-CN/en switching, POST /api/ping 4-hop
     await enAux.flush();
     assert.equal(enAux.elementsById.get('copy-pairing-btn').textContent, 'Copy Prompt for Codex');
     assert.equal(enAux.elementsById.get('copy-claude-pairing-btn').textContent, 'Copy for Claude Code');
+    // Unbound Aux Pane keeps tasks/notifications hidden while displaying CONV_UNBOUND's own ask_codex delegation!
+    assert.equal(enAux.elementsById.get('task-section').hidden, true);
+    assert.equal(enAux.elementsById.get('notification-section').hidden, true);
+    assert.equal(enAux.elementsById.get('ask-section').hidden, false);
+    assert.equal(enAux.elementsById.get('ask-list').children[0].dataset.askId, unboundAsk.ask_id);
 
     await enAux.elementsById.get('copy-claude-pairing-btn').click();
     await enAux.flush();
     const copiedClaudeEn = clipboardItems[clipboardItems.length - 1];
     assert.match(copiedClaudeEn, /Connect to the following Antigravity session 1-to-1.*Claude Code/);
     assert.equal(copiedClaudeEn.includes('CODEX_THREAD_ID'), false);
+    assert.equal(enAux.elementsById.get('bound-conv-codex').textContent, '⇄ Claude Code');
+
+    // Live language switch on Aux header while #pairing-panel is open re-translates #pairing-box immediately!
+    await enAux.elementsById.get('header-lang-select').change('zh-CN');
+    await enAux.flush();
+    assert.match(enAux.elementsById.get('pairing-box').textContent, /请在 Claude Code 中通过/);
+    await enAux.elementsById.get('header-lang-select').change('en');
+    await enAux.flush();
+    assert.match(enAux.elementsById.get('pairing-box').textContent, /Connect to the following Antigravity session/);
+
+    // Clicking Copy Prompt for Codex switches client attribution back from claude-code to codex
+    await enAux.elementsById.get('copy-pairing-btn').click();
+    await enAux.flush();
+    assert.equal(enAux.elementsById.get('bound-conv-codex').hidden, true);
 
     // 8. Switch ui_language to 'zh-CN' via Settings language selector -> persists in SQLite and switches UI & copied prompts to Chinese!
     await enSidebar.elementsById.get('nav-tab-settings').click();

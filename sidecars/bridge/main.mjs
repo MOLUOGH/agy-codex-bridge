@@ -141,6 +141,7 @@ if (isDirectRun) {
       dataDir: paths.dataDir,
       home: paths.home,
       codexHome: paths.codexHome,
+      claudeConfigPath: paths.claudeConfigPath,
       dbPath: paths.dbPath,
       getCurrentVersion: () => version,
       getSettings: () => getBridgeSettings(paths.dbPath),

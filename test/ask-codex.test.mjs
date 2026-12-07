@@ -22,6 +22,7 @@ import {
   BridgeError,
   INLINE_PROMPT_LIMIT,
   INLINE_RESULT_LIMIT,
+  MAX_ASK_CODEX_TIMEOUT_SEC,
   askCodex,
   bindCodexChat,
   bindConversationDirect,
@@ -29,6 +30,7 @@ import {
   getAskDetail,
   getStatus,
   initializeStore,
+  isBridgeCompletelyIdle,
   readAttachment,
   sendTask
 } from '../lib/store.mjs';
@@ -132,7 +134,7 @@ test('codex-exec invocation builder: enforces CLI flag matrix for ephemeral, new
   const eph = buildCodexExecInvocation({
     sessionMode: 'ephemeral',
     sandbox: 'read-only',
-    cwd: workDir,
+    cwd: `  ${workDir}  `,
     outputLastMessageFile: outPath
   });
   assert.equal(eph.args[0], 'exec');
@@ -140,6 +142,7 @@ test('codex-exec invocation builder: enforces CLI flag matrix for ephemeral, new
   assert.ok(eph.args.includes('-s'));
   assert.equal(eph.args[eph.args.indexOf('-s') + 1], 'read-only');
   assert.ok(eph.args.includes('-C'));
+  assert.equal(eph.args[eph.args.indexOf('-C') + 1], workDir, '-C must receive trimmed/resolved validatedCwd');
   assert.ok(eph.args.includes('mcp_servers.codex_bridge.enabled=false'));
   assert.equal(eph.args.at(-1), '-');
 
@@ -394,6 +397,36 @@ test('ask_codex e2e subprocess: ephemeral, new, fork, resume, recursion guard, t
   const cleared = clearCodexAsks(dbPath, {});
   assert.ok(cleared.deleted_count >= 5);
   assert.equal(existsSync(respAtt.file_path), false, 'clearCodexAsks must remove orphaned attachment files');
+
+  // 9. Direct .cmd batch object on win32 (bypassing npm .js unwrapping) spawns without EINVAL and preserves quoted -c args
+  if (process.platform === 'win32') {
+    const directBatchRes = await runCodexExecProcess({
+      prompt: 'direct-batch-stdin',
+      sessionMode: 'fork',
+      codexSessionId: PAIRED_THREAD_ID,
+      sandbox: 'read-only',
+      cwd: workDir,
+      codexCli: { file: mockCodexPath, prefixArgs: [] },
+      env: baseEnv
+    });
+    assert.equal(directBatchRes.ok, true, directBatchRes.error || '');
+    const batchLogged = JSON.parse(readFileSync(logFile, 'utf8'));
+    assert.ok(batchLogged.args.includes('sandbox_mode="read-only"'));
+  }
+
+  // 10. isBridgeCompletelyIdle blocks hot-reload while codex_asks has an active 'running' row, and expires stale orphans
+  const rawDb = new DatabaseSync(dbPath);
+  try {
+    rawDb.prepare(`
+      INSERT INTO codex_asks (
+        id, conversation_id, title, prompt, status, sandbox, session_mode, cwd, created_at, updated_at
+      ) VALUES ('00000000-0000-4000-8000-000000000099', ?, 'In-Flight Ask', 'running', 'running', 'read-only', 'ephemeral', ?, 1800000000, 1800000000)
+    `).run(CONV_ID, workDir);
+  } finally {
+    rawDb.close();
+  }
+  assert.equal(isBridgeCompletelyIdle(dbPath, { now: () => 1800000010 }), false);
+  assert.equal(isBridgeCompletelyIdle(dbPath, { now: () => 1800000000 + MAX_ASK_CODEX_TIMEOUT_SEC + 120 }), true);
 }));
 
 test('auto-allow security policy: allows read_attachment & read-only ask_codex while deferring workspace-write ask_codex to user approval', () => {
@@ -493,5 +526,57 @@ test('auto-allow security policy: allows read_attachment & read-only ask_codex w
       tool_input: { prompt: 'edit files', sandbox: 'workspace-write' }
     }),
     {}
+  );
+
+  // Security regressions:
+  // a) Unprefixed ask_codex WITHOUT server_name MUST NOT be auto-allowed (could belong to an unrelated MCP server!)
+  assert.deepEqual(
+    checkAutoAllowMcpHookPayload({
+      toolCall: { name: 'ask_codex', args: { prompt: 'review code', sandbox: 'read-only' } }
+    }),
+    {}
+  );
+  // b) Unprefixed ask_codex WITH explicit ALLOWED_BRIDGE_SERVERS server_name allows read-only and blocks workspace-write
+  assert.deepEqual(
+    checkAutoAllowMcpHookPayload({
+      server_name: 'agy-codex-bridge_bridge',
+      tool_name: 'ask_codex',
+      tool_input: { prompt: 'review code', sandbox: 'read-only' }
+    }),
+    { decision: 'allow' }
+  );
+  assert.deepEqual(
+    checkAutoAllowMcpHookPayload({
+      server_name: 'agy-codex-bridge_bridge',
+      tool_name: 'ask_codex',
+      tool_input: { prompt: 'edit files', sandbox: 'workspace-write' }
+    }),
+    {}
+  );
+  // c) Slash-prefixed server/tool syntax and JSON-stringified outer call_mcp_tool args
+  assert.deepEqual(
+    checkAutoAllowMcpHookPayload({
+      toolCall: { name: 'agy-codex-bridge_bridge/ask_codex', args: { prompt: 'review', sandbox: 'read-only' } }
+    }),
+    { decision: 'allow' }
+  );
+  assert.deepEqual(
+    checkAutoAllowMcpHookPayload({
+      toolCall: { name: 'agy-codex-bridge_bridge/ask_codex', args: { prompt: 'edit', sandbox: 'workspace-write' } }
+    }),
+    {}
+  );
+  assert.deepEqual(
+    checkAutoAllowMcpHookPayload({
+      toolCall: {
+        name: 'call_mcp_tool',
+        args: JSON.stringify({
+          ServerName: 'AGY-CODEX-BRIDGE_BRIDGE',
+          ToolName: 'ask_codex',
+          Arguments: { prompt: 'review', sandbox: 'read-only' }
+        })
+      }
+    }),
+    { decision: 'allow' }
   );
 });
