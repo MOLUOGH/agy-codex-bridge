@@ -412,17 +412,17 @@ test('store: custom timeout_seconds, anti-collision queue pause on timeout, and 
   cancelTask(dbPath, { task_id: bTask.task_id }, opts);
   assert.equal(reportProgress(dbPath, { task_id: bTask.task_id, message: 'after cancel' }, opts).accepted, false);
 
-  // Regression: extend_timeout_seconds < default (900s) when send_task omitted timeout_seconds MUST NOT shrink timeout!
+  // Regression: extend_timeout_seconds < default (1800s) when send_task omitted timeout_seconds MUST NOT shrink timeout!
   const defaultTimeoutOpts = { now: () => clock };
-  const defaultTask = await sendTask(dbPath, { prompt: 'Default 900s timeout task' }, defaultTimeoutOpts);
-  assert.equal(defaultTask.timeout_seconds, 900);
+  const defaultTask = await sendTask(dbPath, { prompt: 'Default 1800s timeout task' }, defaultTimeoutOpts);
+  assert.equal(defaultTask.timeout_seconds, 1800);
   const nonShrinkingProg = reportProgress(
     dbPath,
     { task_id: defaultTask.task_id, message: 'Step 1/3', extend_timeout_seconds: 300 },
     defaultTimeoutOpts
   );
-  assert.equal(nonShrinkingProg.timeout_seconds, 900);
-  assert.equal((await getResult(dbPath, { task_id: defaultTask.task_id }, defaultTimeoutOpts)).timeout_seconds, 900);
+  assert.equal(nonShrinkingProg.timeout_seconds, 1800);
+  assert.equal((await getResult(dbPath, { task_id: defaultTask.task_id }, defaultTimeoutOpts)).timeout_seconds, 1800);
 }));
 
 test('store: Stop Hook gatekeeper reminds at most once when idle without submit_result, and getTaskDetail/clearHistoryTasks preserve active tasks', () => withTempDir(async dir => {

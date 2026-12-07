@@ -3,7 +3,7 @@
 [![CI](https://github.com/MOLUOGH/agy-codex-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/MOLUOGH/agy-codex-bridge/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 
-[中文文档](./README.md) | [English README](./README_EN.md) | [快速安装](#快速安装) | [核心特性](#核心特性) | [使用流程](#使用流程) | [Agent 安装指南](./docs/INSTALL_AGENT.md)
+[中文文档](./README.md) | [English README](./README_EN.md) | [更新日志](./CHANGELOG.md) | [快速安装](#快速安装) | [核心特性](#核心特性) | [使用流程](#使用流程) | [Agent 安装指南](./docs/INSTALL_AGENT.md)
 
 **Agy Codex Bridge** 是一个面向 **Antigravity 2.38+**、**OpenAI Codex (CLI / Desktop)** 与 **Claude Code** 的本地无屏（Screenless）对等桥接插件：采用**纯内置 Node.js（`>= 22.13` + `node:sqlite`）零第三方依赖**实现，支持 **Codex / Claude Code ⇄ Antigravity 双向对等协同（含多轮 FIFO 排队派单 `send_task`、Antigravity 反向对等委派 `ask_codex`、无需 `task_id` 的 `notify_codex` 三态独立通知）、超长文本自动落盘与 `read_attachment` 分片读取、中英双语（`auto` / `zh-CN` / `en`）可视化控制台 + 一键四跳连通测试（Ping）、Stop Hook 防忘交卷兜底、长任务实时阶段进度回传（`report_progress`）**，并提供**一键跨平台安装/卸载器**。
 
@@ -56,7 +56,7 @@ sh ./install.sh
 ```
 
 > - **新手必读提示**：首次安装插件后，请在 Codex 中新建一条对话（或重开 Codex / Claude Code 会话）以加载刚写入配置文件的 `codex_bridge` 工具。
-> - **环境自检 (`doctor`) 与一键连通测试 (`ping`)**：可在面板右上角点击 **「一键连通测试 (Ping)」**（`< 3s` 只读检测 Sidecar SQLite、`agentapi`、Codex 与可选 Claude Code 四跳延迟），或在 **设置 -> 环境自检 (Doctor)** / 终端运行 `.\install.ps1 --doctor`、`sh ./install.sh --doctor`。
+> - **环境自检 (`doctor`) 与一键连通测试 (`ping`)**：可在面板右上角点击 **「⚡ 连通测试」**（`< 3s` 异步非阻塞只读检测 Sidecar SQLite、`agentapi`、Codex 与可选 Claude Code 四跳延迟），或在 **设置 -> 环境自检 (Doctor)** / 终端运行 `.\install.ps1 --doctor`、`sh ./install.sh --doctor`。
 > - 如需关闭本地只读/回执类 MCP 免确认规则预写，可在安装命令末尾追加 `--no-auto-allow-mcp`。
 
 ---
@@ -77,7 +77,7 @@ sh ./install.sh
    - 双端均提供 `read_attachment` MCP 工具支持按行分页读取（`start_line` / `max_lines`）并强制校验路径包含关系与 SHA-256 完整性；Web UI 内置交互式**附件卡片**（支持展开加载全文、一键复制全文、复制路径与点击复制完整 SHA-256），清理历史记录时自动清理磁盘孤儿附件。
 5. **Claude Code 横向兼容（v0.5.0 新增）**
    - 安装器支持自动探测本机 Claude Code（或通过 `--claude` / `--skip-claude` / `--claude-config <path>` 控制），原子化无损维护 `~/.claude.json` 中的 `mcpServers.codex_bridge`（若原文件 JSON 损坏则拒绝覆盖并安全报错）。
-   - 任务与会话自动记录 `client_kind`（展示 `Codex → Agy` / `Claude Code → Agy` 徽章），面板同时提供 **「复制指令发给 Codex」** 与 **「复制 Claude Code 指令」**（自动去除 Codex 专属 `CODEX_THREAD_ID` 模板词）。
+   - 任务与会话自动记录 `client_kind`（展示 `Codex → Agy` / `Claude Code → Agy` 徽章），面板同时提供 **「复制指令 · Codex」** 与 **「Claude」**（或 `⋯` 菜单内「复制 Claude Code 指令」，自动去除 Codex 专属 `CODEX_THREAD_ID` 模板词）。
 6. **独立上行通知（`notify_codex`）三态追踪 + Stop Hook 防忘交卷 + 长任务进度续期（`report_progress`）**
    - 无需已有 `task_id` 即可调用 `notify_codex` 推送摘要与证据路径，严格区分 `saved`（已保存）→ `delivered_to_chat`（已送达聊天）→ `processed_by_codex`（Codex 已处理）。
    - 长任务超时自动暂停对应会话 FIFO 队列防止插队冲撞，`report_progress` 实时回传百分比并续期超时，Stop Hook 在回合空闲忘交卷时自动兜底提醒一次。
@@ -88,8 +88,8 @@ sh ./install.sh
 
 ### 1. 配对或绑定目标 Antigravity 会话
 
-- **一对一定向直连（推荐）**：在目标 Antigravity 对话右上角 `+ -> Codex Bridge` 点击 **「复制指令发给 Codex」**（或 **「复制 Claude Code 指令」**），粘贴发送给对应客户端聊天，即可建立一对一收发通道而不改动全局默认 `★`。
-- **设为默认兜底会话（可选）**：点击 **「设为默认绑定会话」**，当调用方省略 `conversation_id` 时兜底发往该会话。
+- **一对一定向直连（推荐）**：在目标 Antigravity 对话右上角 `+ -> Codex Bridge` 点击 **「复制指令 · Codex」**（或 **「Claude」**），粘贴发送给对应客户端聊天，即可建立一对一收发通道而不改动全局默认 `★`。
+- **设为默认兜底会话（可选）**：打开会话卡片右上角 `⋯` 菜单点击 **「设为默认兜底会话」**，当调用方省略 `conversation_id` 时兜底发往该会话。
 
 ### 2. MCP 工具一览
 
@@ -97,7 +97,7 @@ Codex / Claude Code 侧（`codex_bridge` MCP Server）：
 
 | 工具名 | 参数 | 说明 |
 | --- | --- | --- |
-| `send_task` | `prompt` (必填), `title?`, `conversation_id?`, `expected_conversation_id?`, `codex_thread_id?`, `client?`, `attachments?`, `timeout_seconds?` (`10..86400`), `wait_seconds?` (`0..30`) | 向已授权 Antigravity 会话投递任务（`>32K` 自动转存附件，支持多轮 FIFO 排队与来源归属） |
+| `send_task` | `prompt` (必填), `title?`, `conversation_id?`, `expected_conversation_id?`, `codex_thread_id?`, `client?`, `attachments?`, `timeout_seconds?` (`10..86400`, 默认 `1800` / 30 分钟), `wait_seconds?` (`0..30`) | 向已授权 Antigravity 会话投递任务（`>32K` 自动转存附件，支持多轮 FIFO 排队与来源归属） |
 | `get_result` | `task_id` (必填), `wait_seconds?` (`0..30`) | 查询队列位置、实时进度（`progress` / `progress_percent`）、附件列表与最终回执 |
 | `read_attachment` | `attachment_id` (必填), `start_line?`, `max_lines?` (`1..2000`), `verify_sha256?` | 按行分页读取受管大文本附件并校验 SHA-256 完整性 |
 | `bind_codex_chat` | `conversation_id?`, `codex_thread_id?`, `delivery_mode?` (`auto` \| `poll_only`), `codex_title?`, `codex_cwd?`, `client?` | 绑定当前聊天至指定 Antigravity 会话以接收 `notify_codex` 独立通知 |

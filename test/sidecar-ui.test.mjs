@@ -100,7 +100,8 @@ test('sidecar-ui: enforces token auth, serves safe HTML/preload, and supports bi
     assert.equal(htmlRes.headers.get('x-content-type-options'), 'nosniff');
     assert.equal(htmlRes.headers.get('cross-origin-resource-policy'), 'same-origin');
     const html = await htmlRes.text();
-    assert.match(html, /Codex Bridge v0\.3\.0/);
+    assert.match(html, /<span id="status-headline">Codex Bridge<\/span>/);
+    assert.match(html, /id="about-version-pill"[^>]*>v0\.3\.0</);
     assert.match(html, /data-surface="aux"/);
     assert.equal(html.includes('innerHTML'), false);
     assert.equal(html.includes('insertAdjacentHTML'), false);
@@ -108,24 +109,46 @@ test('sidecar-ui: enforces token auth, serves safe HTML/preload, and supports bi
     assert.equal(html.includes("connect-src 'self'"), false);
     assert.equal(html.includes('gen-bind-btn'), false, 'Legacy bind-code button must be removed from Web UI');
     assert.equal(html.includes('生成并复制绑定码'), false, 'Legacy bind-code label must be removed from Web UI');
-    assert.match(html, /复制指令发给 Codex/);
+    assert.equal(html.includes('id="surface-pill"'), false, 'Duplicate [当前对话] header pill must be removed');
+    assert.equal(html.includes('id="conv-scope-bar"'), false, 'Duplicated horizontal session filter bar must be removed');
+    assert.equal(html.includes('ptmod-codex-bridge-stats'), false, 'Bulky 4-column stat grid must be replaced by count-bearing filter pills');
+    assert.match(html, /复制指令 · Codex/);
     assert.match(html, /__ANTIGRAVITY_SIDECAR_CONFIG__/);
 
-    // Verify exact Aux Pane #top-actions button ordering:
-    // 1. 复制指令发给 Codex (primary) -> 2. 备注 -> 3. 配对 Codex ID -> 4. 移除本会话授权 (?) -> 5. 设为默认绑定会话 (?)
+    // CSS regression assertions: Windows Chromium dark-mode <select> + <option> white-on-white fix & outer horizontal padding >= 14px
+    assert.match(html, /:root\s*\{\s*color-scheme:\s*dark;/);
+    assert.match(html, /\.ptmod-codex-bridge-select\s*\{[\s\S]*?color-scheme:\s*dark;/);
+    assert.match(
+      html,
+      /\.ptmod-codex-bridge-select option,\s*\.ptmod-codex-bridge-select optgroup\s*\{[\s\S]*?background-color:\s*#18181b;[\s\S]*?color:\s*#f4f4f5;/
+    );
+    for (const selId of [
+      'header-lang-select',
+      'setting-language-select',
+      'setting-timeout-select',
+      'setting-timeout-custom-unit',
+      'update-channel-select'
+    ]) {
+      assert.match(html, new RegExp(`<select[^>]*class="[^"]*ptmod-codex-bridge-select[^"]*"[^>]*id="${selId}"`));
+    }
+    assert.match(html, /\.ptmod-codex-bridge-wrap\s*\{[\s\S]*?box-sizing:\s*border-box;[\s\S]*?padding:\s*14px 16px;/);
+
+    // Verify slim Aux Pane #top-actions + '...' (#aux-more-menu) ordering:
+    // Visible: [复制指令 · Codex] -> [Claude] -> [⋯]
+    // Inside ⋯ menu: 修改会话备注 -> 手动配对 ID -> 设为默认兜底会话 -> 移除本会话授权
     const idxCopyCta = html.indexOf('id="copy-pairing-btn"');
+    const idxCopyClaude = html.indexOf('id="copy-claude-pairing-btn"');
+    const idxAuxMoreBtn = html.indexOf('id="aux-more-btn"');
     const idxEditLabel = html.indexOf('id="edit-aux-label-btn"');
     const idxEditCodex = html.indexOf('id="edit-aux-codex-btn"');
-    const idxUnbind = html.indexOf('id="unbind-btn"');
-    const idxUnbindHelp = html.indexOf('id="unbind-help-btn"');
     const idxBindDefault = html.indexOf('id="bind-current-btn"');
-    const idxDefaultHelp = html.indexOf('id="default-help-btn"');
-    assert.ok(idxCopyCta > 0 && idxCopyCta < idxEditLabel);
+    const idxUnbind = html.indexOf('id="unbind-btn"');
+    assert.ok(idxCopyCta > 0 && idxCopyCta < idxCopyClaude);
+    assert.ok(idxCopyClaude < idxAuxMoreBtn);
+    assert.ok(idxAuxMoreBtn < idxEditLabel);
     assert.ok(idxEditLabel < idxEditCodex);
-    assert.ok(idxEditCodex < idxUnbind);
-    assert.ok(idxUnbind < idxUnbindHelp);
-    assert.ok(idxUnbindHelp < idxBindDefault);
-    assert.ok(idxBindDefault < idxDefaultHelp);
+    assert.ok(idxEditCodex < idxBindDefault);
+    assert.ok(idxBindDefault < idxUnbind);
 
     const sidebarHtmlRes = await fetch(`${base}/sidebar`);
     assert.equal(sidebarHtmlRes.status, 200);
@@ -377,7 +400,6 @@ function buildMiniDomHarness({
 
   registerId('status-dot', 'span');
   registerId('status-headline', 'span');
-  registerId('surface-pill', 'span');
   registerId('sidebar-nav-tabs', 'div', initialSurface !== 'sidebar');
   registerId('nav-tab-console', 'button');
   registerId('nav-tab-settings', 'button');
@@ -392,7 +414,7 @@ function buildMiniDomHarness({
     headerLangSel.appendChild(opt);
   }
   headerLangSel.value = 'auto';
-  registerId('header-refresh-btn', 'button', initialSurface !== 'sidebar');
+  registerId('header-refresh-btn', 'button', true);
   registerId('ping-result-panel', 'div', true);
   registerId('ping-panel-title', 'span');
   registerId('ping-overall-pill', 'span');
@@ -400,6 +422,7 @@ function buildMiniDomHarness({
   registerId('close-ping-btn', 'button');
   registerId('ping-hop-list', 'div');
   registerId('aux-conv-box', 'div', initialSurface === 'sidebar');
+  registerId('aux-meta-row', 'div', true);
   registerId('bound-conv-title', 'span');
   registerId('bound-conv-label', 'span', true);
   registerId('bound-conv-workspace', 'span', true);
@@ -417,22 +440,30 @@ function buildMiniDomHarness({
   registerId('bound-conv-badge', 'span');
   const authBadgeHelp = registerId('auth-badge-help-btn', 'button');
   authBadgeHelp.className = 'ptmod-codex-bridge-help-btn';
-  registerId('bound-conv-uuid', 'div', true);
+  registerId('bound-conv-uuid', 'button', true);
   registerId('bound-conv-desc', 'p', true);
   registerId('top-actions', 'div', initialSurface === 'sidebar');
   const copyBtn = registerId('copy-pairing-btn', 'button', true);
-  copyBtn.className = 'ptmod-codex-bridge-btn';
+  copyBtn.className = 'ptmod-codex-bridge-btn small';
   const copyClaudeBtn = registerId('copy-claude-pairing-btn', 'button', true);
-  copyClaudeBtn.className = 'ptmod-codex-bridge-btn accent';
-  registerId('unbind-group', 'span', true);
-  registerId('unbind-btn', 'button', true);
-  const unbindHelp = registerId('unbind-help-btn', 'button');
-  unbindHelp.className = 'ptmod-codex-bridge-help-btn';
-  registerId('bind-default-group', 'span', true);
+  copyClaudeBtn.className = 'ptmod-codex-bridge-btn secondary small';
+  const auxMoreWrap = registerId('aux-more-wrap', 'div', true);
+  auxMoreWrap.className = 'ptmod-codex-bridge-menu-wrap';
+  const auxMoreBtn = registerId('aux-more-btn', 'button');
+  auxMoreBtn.className = 'ptmod-codex-bridge-more-btn';
+  auxMoreBtn.setAttribute('aria-expanded', 'false');
+  const auxMoreMenu = registerId('aux-more-menu', 'div', true);
+  auxMoreMenu.className = 'ptmod-codex-bridge-overflow-menu';
+  auxMoreWrap.appendChild(auxMoreBtn);
+  auxMoreWrap.appendChild(auxMoreMenu);
   const bindDefBtn = registerId('bind-current-btn', 'button', true);
-  bindDefBtn.className = 'ptmod-codex-bridge-btn secondary';
-  const defHelp = registerId('default-help-btn', 'button');
-  defHelp.className = 'ptmod-codex-bridge-help-btn';
+  bindDefBtn.className = 'ptmod-codex-bridge-menu-item';
+  const unbindBtnEl = registerId('unbind-btn', 'button', true);
+  unbindBtnEl.className = 'ptmod-codex-bridge-menu-item danger-item';
+  auxMoreMenu.appendChild(elementsById.get('edit-aux-label-btn'));
+  auxMoreMenu.appendChild(elementsById.get('edit-aux-codex-btn'));
+  auxMoreMenu.appendChild(bindDefBtn);
+  auxMoreMenu.appendChild(unbindBtnEl);
   registerId('pairing-panel', 'div', true);
   registerId('pairing-panel-hint', 'span');
   registerId('pairing-box', 'div');
@@ -462,22 +493,14 @@ function buildMiniDomHarness({
   const sessionsHelp = registerId('sessions-help-btn', 'button');
   sessionsHelp.className = 'ptmod-codex-bridge-help-btn';
   registerId('authorized-count-text', 'span');
+  registerId('clear-session-filter-btn', 'button', true);
   registerId('clear-all-bindings-btn', 'button', true);
   registerId('authorized-conv-list', 'div');
   registerId('task-section', 'section', initialSurface !== 'sidebar');
   registerId('task-section-title', 'h2');
-  registerId('conv-scope-bar', 'div', initialSurface !== 'sidebar');
   registerId('clear-history-btn', 'button', true);
   registerId('cancel-queued-btn', 'button', true);
-  registerId('refresh-btn', 'button');
-  registerId('count-queued', 'span');
-  registerId('count-active', 'span');
-  registerId('count-done', 'span');
-  registerId('count-cancelled', 'span');
-  registerId('stat-label-queued', 'span');
-  registerId('stat-label-active', 'span');
-  registerId('stat-label-done', 'span');
-  registerId('stat-label-cancelled', 'span');
+  registerId('refresh-btn', 'button', true);
   registerId('task-list', 'div');
   registerId('notification-section', 'section', initialSurface !== 'sidebar');
   registerId('notification-section-title', 'h2');
@@ -560,7 +583,7 @@ function buildMiniDomHarness({
   popEl._rect = { left: 12, right: 288, top: 64, bottom: 152, width: 276, height: 88 };
 
   for (const filter of ['all', 'active', 'done', 'cancelled', 'failed']) {
-    const tab = new FakeElement('button');
+    const tab = registerId(`filter-tab-${filter}`, 'button');
     tab.className = 'ptmod-codex-bridge-tab';
     tab.setAttribute('data-filter', filter);
     tab.setAttribute('aria-selected', filter === 'all' ? 'true' : 'false');
@@ -659,7 +682,18 @@ function buildMiniDomHarness({
   const compiled = new vm.Script(scriptSource, { filename: 'sidecar-ui-inline.js' });
   compiled.runInNewContext(sandbox);
 
-  return { elementsById, filterTabElements, windowObj, docListeners, flush };
+  const dispatchDocClick = async (targetEl = bodyEl) => {
+    for (const fn of docListeners.get('click') || []) {
+      await fn({ target: targetEl, preventDefault() {}, stopPropagation() {} });
+    }
+  };
+  const dispatchDocKeydown = async key => {
+    for (const fn of docListeners.get('keydown') || []) {
+      await fn({ key, preventDefault() {}, stopPropagation() {} });
+    }
+  };
+
+  return { elementsById, filterTabElements, windowObj, docListeners, dispatchDocClick, dispatchDocKeydown, flush };
 }
 
 test('sidecar-ui scoping, pairing prompt, full-text expand, and clear history across Aux Pane & Global Sidebar', () => withTempDir(async dir => {
@@ -776,16 +810,24 @@ test('sidecar-ui scoping, pairing prompt, full-text expand, and clear history ac
     });
     await unboundDom.flush();
 
-    assert.equal(unboundDom.elementsById.get('status-headline').textContent, '当前对话未配对授权');
+    assert.equal(unboundDom.elementsById.get('status-headline').textContent, 'Codex Bridge');
+    assert.equal(unboundDom.elementsById.get('status-dot').dataset.state, 'pending');
+    assert.equal(unboundDom.elementsById.get('header-refresh-btn').hidden, true);
+    assert.equal(unboundDom.elementsById.get('refresh-btn').hidden, true);
     assert.equal(unboundDom.elementsById.get('bound-conv-badge').textContent, '未配对授权');
     assert.equal(unboundDom.elementsById.get('bound-conv-title').textContent, '新开的未绑定对话');
+    assert.equal(unboundDom.elementsById.get('bound-conv-desc').hidden, false);
+    assert.equal(unboundDom.elementsById.get('bound-conv-uuid').textContent, '#' + CONV_UNBOUND.slice(0, 8));
+    assert.equal(unboundDom.elementsById.get('bound-conv-uuid').title, CONV_UNBOUND);
     assert.equal(unboundDom.elementsById.get('task-section').hidden, true);
     assert.equal(unboundDom.elementsById.get('task-list').children.length, 0);
     assert.equal(unboundDom.elementsById.get('copy-pairing-btn').hidden, false);
+    assert.equal(unboundDom.elementsById.get('copy-pairing-btn').textContent, '复制指令 · Codex');
+    assert.equal(unboundDom.elementsById.get('copy-claude-pairing-btn').textContent, 'Claude');
     assert.equal(unboundDom.elementsById.get('bind-current-btn').hidden, false);
     assert.equal(unboundDom.elementsById.get('unbind-btn').hidden, true);
 
-    // Click "复制指令发给 Codex" on CONV_UNBOUND -> authorizes CONV_UNBOUND with workspace & title WITHOUT disturbing CONV_DEFAULT!
+    // Click "复制指令 · Codex" on CONV_UNBOUND -> authorizes CONV_UNBOUND with workspace & title WITHOUT disturbing CONV_DEFAULT!
     await unboundDom.elementsById.get('copy-pairing-btn').click();
     await unboundDom.flush();
     assert.equal(copiedTexts.length, 1);
@@ -793,32 +835,66 @@ test('sidecar-ui scoping, pairing prompt, full-text expand, and clear history ac
     assert.match(copiedTexts[0], /new-feature/);
     assert.match(copiedTexts[0], new RegExp(CONV_UNBOUND));
     assert.equal(unboundDom.elementsById.get('pairing-panel').hidden, false);
-    assert.equal(unboundDom.elementsById.get('status-headline').textContent, '当前对话已配对授权');
-    assert.equal(unboundDom.elementsById.get('bound-conv-badge').textContent, '已授权 · 一对一直连');
+    assert.equal(unboundDom.elementsById.get('status-headline').textContent, 'Codex Bridge');
+    assert.equal(unboundDom.elementsById.get('status-dot').dataset.state, 'healthy');
+    assert.equal(unboundDom.elementsById.get('bound-conv-badge').textContent, '已授权');
+    assert.equal(unboundDom.elementsById.get('bound-conv-desc').hidden, true, 'Instructional paragraph must hide once session is paired');
     assert.match(unboundDom.elementsById.get('feedback-toast').textContent, /已复制.*Codex/);
 
     // Global default MUST still be CONV_DEFAULT!
     const afterPairGlobal = await (await fetch(`${base}/api/status`, { headers: authHeaders })).json();
     assert.equal(afterPairGlobal.conversation_id, CONV_DEFAULT);
 
-    // F. Client DOM execution 2: Bound Default Aux Pane shows Chinese title, scoped tasks, click-to-expand full text, and scoped queue clear
+    // F. Client DOM execution 2: Bound Default Aux Pane shows Chinese title, short #uuid copy badge, '...' overflow menu, count-bearing filter pills, and scoped queue clear
+    const boundCopied = [];
     const boundDom = buildMiniDomHarness({
       html: auxHtml,
       base,
       token: UI_TOKEN,
-      hostConversationId: CONV_DEFAULT
+      hostConversationId: CONV_DEFAULT,
+      onClipboardWrite: t => boundCopied.push(t)
     });
     await boundDom.flush();
 
-    assert.equal(boundDom.elementsById.get('status-headline').textContent, '当前对话已配对授权');
-    assert.equal(boundDom.elementsById.get('bound-conv-badge').textContent, '★ 已授权 · 默认兜底');
+    assert.equal(boundDom.elementsById.get('status-headline').textContent, 'Codex Bridge');
+    assert.equal(boundDom.elementsById.get('status-dot').dataset.state, 'healthy');
+    assert.equal(boundDom.elementsById.get('bound-conv-badge').textContent, '★ 默认');
+    assert.equal(boundDom.elementsById.get('bound-conv-desc').hidden, true);
     assert.equal(boundDom.elementsById.get('bind-current-btn').hidden, true);
     assert.equal(boundDom.elementsById.get('unbind-btn').hidden, false);
     assert.equal(boundDom.elementsById.get('bound-conv-title').textContent, '订单结算幂等性审计与压测');
-    assert.equal(boundDom.elementsById.get('bound-conv-uuid').textContent, CONV_DEFAULT);
+    assert.equal(boundDom.elementsById.get('bound-conv-uuid').textContent, '#' + CONV_DEFAULT.slice(0, 8));
+    assert.equal(boundDom.elementsById.get('bound-conv-uuid').title, CONV_DEFAULT);
+
+    // Clicking short #uuid badge copies full 36-char UUID and shows localized toast
+    await boundDom.elementsById.get('bound-conv-uuid').click();
+    await boundDom.flush();
+    assert.equal(boundCopied[boundCopied.length - 1], CONV_DEFAULT);
+    assert.equal(boundDom.elementsById.get('feedback-toast').textContent, '已复制完整会话 UUID');
+
+    // Aux '...' overflow menu toggles aria-expanded and closes on Escape or outside click
+    const auxMoreBtn = boundDom.elementsById.get('aux-more-btn');
+    const auxMoreMenu = boundDom.elementsById.get('aux-more-menu');
+    assert.equal(auxMoreBtn.getAttribute('aria-expanded'), 'false');
+    assert.equal(auxMoreMenu.hidden, true);
+    await auxMoreBtn.click();
+    assert.equal(auxMoreBtn.getAttribute('aria-expanded'), 'true');
+    assert.equal(auxMoreMenu.hidden, false);
+    await boundDom.dispatchDocKeydown('Escape');
+    assert.equal(auxMoreBtn.getAttribute('aria-expanded'), 'false');
+    assert.equal(auxMoreMenu.hidden, true);
+    await auxMoreBtn.click();
+    assert.equal(auxMoreMenu.hidden, false);
+    await boundDom.dispatchDocClick();
+    assert.equal(auxMoreBtn.getAttribute('aria-expanded'), 'false');
+    assert.equal(auxMoreMenu.hidden, true);
+
     assert.equal(boundDom.elementsById.get('task-section').hidden, false);
-    assert.equal(boundDom.elementsById.get('count-done').textContent, '2');
-    assert.equal(boundDom.elementsById.get('count-queued').textContent, '1');
+    assert.equal(boundDom.elementsById.get('filter-tab-all').textContent, '全部 3');
+    assert.equal(boundDom.elementsById.get('filter-tab-active').textContent, '排队/执行中 1');
+    assert.equal(boundDom.elementsById.get('filter-tab-done').textContent, '已完成 2');
+    assert.equal(boundDom.elementsById.get('filter-tab-cancelled').textContent, '已取消 0');
+    assert.equal(boundDom.elementsById.get('filter-tab-failed').textContent, '异常/超时 0');
     assert.equal(boundDom.elementsById.get('task-list').children.length, 3);
 
     // Expand JOB-024-A card and verify full untruncated prompt & result render
@@ -836,26 +912,77 @@ test('sidecar-ui scoping, pairing prompt, full-text expand, and clear history ac
     // Clearing queue inside CONV_DEFAULT Aux Pane must NOT cancel CONV_ACTIVE_ALT's queued task!
     await boundDom.elementsById.get('cancel-queued-btn').click();
     await boundDom.flush();
-    assert.equal(boundDom.elementsById.get('count-queued').textContent, '0');
+    assert.equal(boundDom.elementsById.get('filter-tab-active').textContent, '排队/执行中 0');
+    assert.equal(boundDom.elementsById.get('filter-tab-cancelled').textContent, '已取消 1');
 
-    // G. Client DOM execution 3: Left-hand Sidebar Console (/sidebar) shows all sessions, live progress, and clears completed history with 2-click confirmation
+    // G. Client DOM execution 3: Left-hand Sidebar Console (/sidebar) slim header, 2-line session rows, click-to-filter, 3 row controls + '...', and clear history
     const sidebarHtml = await (await fetch(`${base}/sidebar`)).text();
     const sidebarJumps = [];
+    const sidebarCopied = [];
     const sidebarDom = buildMiniDomHarness({
       html: sidebarHtml,
       base,
       token: UI_TOKEN,
       hostConversationId: '',
-      onToggleConversation: id => sidebarJumps.push(id)
+      onToggleConversation: id => sidebarJumps.push(id),
+      onClipboardWrite: t => sidebarCopied.push(t)
     });
     await sidebarDom.flush();
 
     assert.equal(sidebarDom.elementsById.get('sidebar-sessions-section').hidden, false);
     assert.equal(sidebarDom.elementsById.get('task-section').hidden, false);
-    assert.equal(sidebarDom.elementsById.get('count-queued').textContent, '1');
-    assert.equal(sidebarDom.elementsById.get('count-done').textContent, '3');
+    assert.equal(sidebarDom.elementsById.get('header-refresh-btn').hidden, true);
+    assert.equal(sidebarDom.elementsById.get('refresh-btn').hidden, true);
+    assert.equal(sidebarDom.elementsById.get('status-headline').textContent, 'Codex Bridge · 4 个活跃会话');
+    assert.equal(sidebarDom.elementsById.get('filter-tab-all').textContent, '全部 6');
+    assert.equal(sidebarDom.elementsById.get('filter-tab-active').textContent, '排队/执行中 2');
+    assert.equal(sidebarDom.elementsById.get('filter-tab-done').textContent, '已完成 3');
+    assert.equal(sidebarDom.elementsById.get('filter-tab-cancelled').textContent, '已取消 1');
     assert.equal(sidebarDom.elementsById.get('authorized-conv-list').children.length, 4);
-    assert.match(sidebarDom.elementsById.get('status-headline').textContent, /订单结算幂等性审计与压测/);
+    assert.equal(sidebarDom.elementsById.get('clear-session-filter-btn').hidden, true);
+
+    // Verify 2-line session rows: ★ 默认 ONLY on CONV_DEFAULT (zero '已授权 · 一对一直连' stickers), live '⚡ 1 执行 · 1 排队' pill on CONV_ACTIVE_ALT, and 3 controls per row
+    const sessionRows = sidebarDom.elementsById.get('authorized-conv-list').children;
+    const defaultRow = sessionRows.find(r => r.dataset.conversationId === CONV_DEFAULT);
+    const altRow = sessionRows.find(r => r.dataset.conversationId === CONV_ACTIVE_ALT);
+    assert.ok(defaultRow && altRow);
+    assert.ok(defaultRow.children[0].children[0].children.some(el => el.textContent === '★ 默认'));
+    assert.equal(altRow.children[0].children[0].children.some(el => /已授权/.test(el.textContent)), false);
+    const altActivityPill = altRow.children[0].children[0].children.find(el => el.dataset.testid === 'session-activity-pill');
+    assert.ok(altActivityPill);
+    assert.equal(altActivityPill.textContent, '⚡ 1 执行 · 1 排队');
+    assert.equal(altRow.children[1].children.length, 3, 'Each session row must have exactly 3 controls ([打开], [复制指令], [⋯])');
+    assert.equal(altRow.children[1].children[0].textContent, '打开');
+    assert.equal(altRow.children[1].children[1].textContent, '复制指令');
+    assert.equal(altRow.children[1].children[2].children[0].textContent, '⋯');
+
+    // Clicking '打开' calls toggleConversation without toggling session filter; clicking #shortUuid copies full UUID without toggling filter
+    await altRow.children[1].children[0].click();
+    assert.deepEqual(sidebarJumps, [CONV_ACTIVE_ALT]);
+    assert.equal(sidebarDom.elementsById.get('clear-session-filter-btn').hidden, true);
+    const altUuidBtn = altRow.children[0].children[0].children.find(el => el.dataset.testid === 'session-uuid-badge');
+    await altUuidBtn.click();
+    await sidebarDom.flush();
+    assert.equal(sidebarCopied[sidebarCopied.length - 1], CONV_ACTIVE_ALT);
+    assert.equal(sidebarDom.elementsById.get('feedback-toast').textContent, '已复制完整会话 UUID');
+    assert.equal(sidebarDom.elementsById.get('clear-session-filter-btn').hidden, true);
+
+    // Click-to-filter session row -> highlights row, shows '显示全部会话 ×', and filters task feed & counts to CONV_ACTIVE_ALT!
+    await altRow.click();
+    await sidebarDom.flush();
+    const filteredAltRow = sidebarDom.elementsById.get('authorized-conv-list').children.find(r => r.dataset.conversationId === CONV_ACTIVE_ALT);
+    assert.equal(filteredAltRow.dataset.selected, 'true');
+    assert.equal(sidebarDom.elementsById.get('clear-session-filter-btn').hidden, false);
+    assert.equal(sidebarDom.elementsById.get('clear-session-filter-btn').textContent, '显示全部会话 ×');
+    assert.equal(sidebarDom.elementsById.get('filter-tab-all').textContent, '全部 2');
+    assert.equal(sidebarDom.elementsById.get('filter-tab-active').textContent, '排队/执行中 2');
+    assert.equal(sidebarDom.elementsById.get('filter-tab-done').textContent, '已完成 0');
+
+    // Click '显示全部会话 ×' -> resets session filter back to all 4 sessions!
+    await sidebarDom.elementsById.get('clear-session-filter-btn').click();
+    await sidebarDom.flush();
+    assert.equal(sidebarDom.elementsById.get('clear-session-filter-btn').hidden, true);
+    assert.equal(sidebarDom.elementsById.get('filter-tab-all').textContent, '全部 6');
     assert.equal(sidebarDom.elementsById.get('clear-history-btn').hidden, false);
 
     // Two-click confirmation on clear-history-btn deletes completed/cancelled history while preserving active+queued tasks!
@@ -863,12 +990,12 @@ test('sidecar-ui scoping, pairing prompt, full-text expand, and clear history ac
     assert.match(sidebarDom.elementsById.get('clear-history-btn').textContent, /再次点击确认清理/);
     await sidebarDom.elementsById.get('clear-history-btn').click();
     await sidebarDom.flush();
-    assert.equal(sidebarDom.elementsById.get('count-done').textContent, '0');
-    assert.equal(sidebarDom.elementsById.get('count-active').textContent, '1');
-    assert.equal(sidebarDom.elementsById.get('count-queued').textContent, '1');
+    assert.equal(sidebarDom.elementsById.get('filter-tab-done').textContent, '已完成 0');
+    assert.equal(sidebarDom.elementsById.get('filter-tab-cancelled').textContent, '已取消 0');
+    assert.equal(sidebarDom.elementsById.get('filter-tab-active').textContent, '排队/执行中 2');
     assert.equal(sidebarDom.elementsById.get('clear-history-btn').hidden, true);
 
-    // H. Idle authorized 1-to-1 Aux Pane shows green '当前对话已配对授权' and displays its own task list directly
+    // H. Idle authorized 1-to-1 Aux Pane shows green dot + '已授权' badge, hides instructional desc, and displays its own task list directly
     const idleAuthDom = buildMiniDomHarness({
       html: auxHtml,
       base,
@@ -876,9 +1003,51 @@ test('sidecar-ui scoping, pairing prompt, full-text expand, and clear history ac
       hostConversationId: CONV_ID
     });
     await idleAuthDom.flush();
-    assert.equal(idleAuthDom.elementsById.get('status-headline').textContent, '当前对话已配对授权');
+    assert.equal(idleAuthDom.elementsById.get('status-headline').textContent, 'Codex Bridge');
     assert.equal(idleAuthDom.elementsById.get('status-dot').dataset.state, 'healthy');
+    assert.equal(idleAuthDom.elementsById.get('bound-conv-badge').textContent, '已授权');
+    assert.equal(idleAuthDom.elementsById.get('bound-conv-desc').hidden, true);
     assert.equal(idleAuthDom.elementsById.get('task-section').hidden, false);
+
+    // I. Aux Pane with empty hostConversationId hides #bound-conv-uuid, #top-actions, and #aux-more-wrap cleanly while showing short guidance
+    const noHostAuxDom = buildMiniDomHarness({
+      html: auxHtml,
+      base,
+      token: UI_TOKEN,
+      hostConversationId: ''
+    });
+    await noHostAuxDom.flush();
+    assert.equal(noHostAuxDom.elementsById.get('bound-conv-uuid').hidden, true);
+    assert.equal(noHostAuxDom.elementsById.get('top-actions').hidden, true);
+    assert.equal(noHostAuxDom.elementsById.get('aux-more-wrap').hidden, true);
+    assert.equal(noHostAuxDom.elementsById.get('bound-conv-desc').hidden, false);
+
+    // J. Sidebar row '...' menu actions: '设为默认' promotes CONV_ID, and '移除授权' on filtered row clears filter automatically
+    const convIdRow = sidebarDom.elementsById.get('authorized-conv-list').children.find(r => r.dataset.conversationId === CONV_ID);
+    assert.ok(convIdRow);
+    const convIdMoreBtn = convIdRow.children[1].children[2].children[0];
+    const convIdMoreMenu = convIdRow.children[1].children[2].children[1];
+    await convIdMoreBtn.click();
+    const setDefaultMenuBtn = convIdMoreMenu.children.find(b => b.dataset.testid === 'session-set-default-btn');
+    assert.ok(setDefaultMenuBtn, 'Non-default session row must expose 设为默认 in overflow menu');
+    await setDefaultMenuBtn.click();
+    await sidebarDom.flush();
+    const promotedRow = sidebarDom.elementsById.get('authorized-conv-list').children.find(r => r.dataset.conversationId === CONV_ID);
+    assert.ok(promotedRow.children[0].children[0].children.some(el => el.textContent === '★ 默认'));
+
+    await promotedRow.click();
+    await sidebarDom.flush();
+    assert.equal(sidebarDom.elementsById.get('clear-session-filter-btn').hidden, false);
+    const filteredPromotedRow = sidebarDom.elementsById.get('authorized-conv-list').children.find(r => r.dataset.conversationId === CONV_ID);
+    await filteredPromotedRow.children[1].children[2].children[0].click();
+    const revokeMenuBtn = filteredPromotedRow.children[1].children[2].children[1].children.find(b => b.dataset.testid === 'session-revoke-btn');
+    await revokeMenuBtn.click();
+    await sidebarDom.flush();
+    assert.equal(sidebarDom.elementsById.get('clear-session-filter-btn').hidden, true);
+    assert.equal(
+      sidebarDom.elementsById.get('authorized-conv-list').children.some(r => r.dataset.conversationId === CONV_ID),
+      false
+    );
   } finally {
     await ui.close();
   }
@@ -939,8 +1108,10 @@ test('sidecar-ui edge cases: pins active + FIFO queued tasks above deep queues a
     });
     await altDom.flush();
     assert.equal(altDom.elementsById.get('task-section').hidden, false);
-    assert.equal(altDom.elementsById.get('status-headline').textContent, '本对话有异常/超时任务待处理');
-    assert.equal(altDom.elementsById.get('count-cancelled').textContent, '1');
+    assert.equal(altDom.elementsById.get('status-headline').textContent, 'Codex Bridge');
+    assert.equal(altDom.elementsById.get('status-dot').dataset.state, 'pending');
+    assert.equal(altDom.elementsById.get('bound-conv-badge').textContent, '待处理');
+    assert.equal(altDom.elementsById.get('filter-tab-failed').textContent, '异常/超时 1');
     assert.equal(altDom.elementsById.get('task-list').children.length, 1);
 
     // Default conversation with 1 executing + 16 queued tasks pins EXEC-NOW first, then Q-1, Q-2, ... in FIFO order
@@ -1017,8 +1188,11 @@ test('sidecar-ui regressions: no infinite detail-fetch loop on error, clean clea
     await pairedAux.elementsById.get('copy-pairing-btn').click();
     await pairedAux.flush();
 
-    // Edit optional label via inline Aux editor
+    // Edit optional label via '...' overflow menu -> inline Aux editor
+    await pairedAux.elementsById.get('aux-more-btn').click();
+    assert.equal(pairedAux.elementsById.get('aux-more-menu').hidden, false);
     await pairedAux.elementsById.get('edit-aux-label-btn').click();
+    assert.equal(pairedAux.elementsById.get('aux-more-menu').hidden, true);
     pairedAux.elementsById.get('aux-label-input').value = '窗口B';
     await pairedAux.elementsById.get('save-aux-label-btn').click();
     await pairedAux.flush();
@@ -1041,7 +1215,7 @@ test('sidecar-ui regressions: no infinite detail-fetch loop on error, clean clea
     await pairedAux.elementsById.get('refresh-btn').click();
     await pairedAux.flush();
     assert.equal(pairedAux.elementsById.get('task-section').hidden, false);
-    assert.equal(pairedAux.elementsById.get('count-done').textContent, '1');
+    assert.equal(pairedAux.elementsById.get('filter-tab-done').textContent, '已完成 1');
 
     // Freshly opened Aux Pane on an authorized 1-to-1 session immediately displays its own task history!
     const freshPairedAux = buildMiniDomHarness({
@@ -1051,9 +1225,10 @@ test('sidecar-ui regressions: no infinite detail-fetch loop on error, clean clea
       hostConversationId: CONV_ACTIVE_ALT
     });
     await freshPairedAux.flush();
-    assert.equal(freshPairedAux.elementsById.get('status-headline').textContent, '当前对话已配对授权');
+    assert.equal(freshPairedAux.elementsById.get('status-headline').textContent, 'Codex Bridge');
+    assert.equal(freshPairedAux.elementsById.get('bound-conv-badge').textContent, '已授权');
     assert.equal(freshPairedAux.elementsById.get('task-section').hidden, false);
-    assert.equal(freshPairedAux.elementsById.get('count-done').textContent, '1');
+    assert.equal(freshPairedAux.elementsById.get('filter-tab-done').textContent, '已完成 1');
 
     // 2. Sidebar task card displays title + optional label + workspace, and clearing label works
     const sidebarDom = buildMiniDomHarness({
@@ -1202,9 +1377,11 @@ test('sidecar-ui v0.4.0: Codex chat pairing in Aux/Sidebar, three-state notify_c
     assert.equal(boundDom.elementsById.get('notif-count-delivered').textContent, '1');
     assert.equal(boundDom.elementsById.get('notif-count-processed').textContent, '1');
 
-    // Bind a Codex thread UUID via the Aux Pane inline editor
+    // Bind a Codex thread UUID via the Aux Pane '...' menu -> inline editor
     const targetCodexUuid = '0195f2c0-1000-7000-8000-000000000001';
+    await boundDom.elementsById.get('aux-more-btn').click();
     await boundDom.elementsById.get('edit-aux-codex-btn').click();
+    assert.equal(boundDom.elementsById.get('aux-more-menu').hidden, true);
     boundDom.elementsById.get('aux-codex-input').value = targetCodexUuid;
     await boundDom.elementsById.get('save-aux-codex-btn').click();
     await boundDom.flush();
@@ -1371,18 +1548,19 @@ test('sidecar-ui v0.4.0 polish: viewport-clamped ? tooltips at 320px and Sidebar
     });
     await narrowAux.flush();
 
-    const defaultHelpBtn = narrowAux.elementsById.get('default-help-btn');
-    defaultHelpBtn._rect = { left: 294, right: 312, top: 80, bottom: 98, width: 18, height: 18 };
-    await defaultHelpBtn.click();
+    const badgeHelpBtn = narrowAux.elementsById.get('auth-badge-help-btn');
+    badgeHelpBtn._rect = { left: 294, right: 312, top: 80, bottom: 98, width: 18, height: 18 };
+    await badgeHelpBtn.click();
     const pop = narrowAux.elementsById.get('help-popover');
     assert.equal(pop.hidden, false);
-    assert.match(pop.textContent, /默认绑定会话/);
+    assert.match(pop.textContent, /白名单/);
     const rightClampedLeft = parseInt(pop.style.left, 10);
     assert.ok(rightClampedLeft >= 12, `Expected left >= 12, got ${rightClampedLeft}`);
     assert.ok(rightClampedLeft + 276 <= 308, `Expected right edge <= 308 on 320px viewport, got ${rightClampedLeft + 276}`);
+    await badgeHelpBtn.click();
+    assert.equal(pop.hidden, true);
 
     // Far-left button also clamps >= 12px
-    const badgeHelpBtn = narrowAux.elementsById.get('auth-badge-help-btn');
     badgeHelpBtn._rect = { left: 2, right: 20, top: 40, bottom: 58, width: 18, height: 18 };
     await badgeHelpBtn.click();
     assert.equal(pop.hidden, false);
@@ -1403,9 +1581,25 @@ test('sidecar-ui v0.4.0 polish: viewport-clamped ? tooltips at 320px and Sidebar
     });
     await sidebarDom.flush();
 
-    // Verify Sidebar session row #1 CTA label is '复制指令发给 Codex'
+    // Verify Sidebar session row 3-control bar ([打开], [复制指令], [⋯]) and '...' menu items
     const firstSessionRow = sidebarDom.elementsById.get('authorized-conv-list').children[0];
-    assert.equal(firstSessionRow.children[1].children[0].textContent, '复制指令发给 Codex');
+    assert.equal(firstSessionRow.children[1].children[0].textContent, '打开');
+    assert.equal(firstSessionRow.children[1].children[1].textContent, '复制指令');
+    const rowMoreWrap = firstSessionRow.children[1].children[2];
+    const rowMoreBtn = rowMoreWrap.children[0];
+    const rowMoreMenu = rowMoreWrap.children[1];
+    assert.equal(rowMoreBtn.textContent, '⋯');
+    assert.equal(rowMoreMenu.hidden, true);
+    await rowMoreBtn.click();
+    assert.equal(rowMoreMenu.hidden, false);
+    assert.equal(rowMoreBtn.getAttribute('aria-expanded'), 'true');
+    assert.equal(rowMoreMenu.children[0].textContent, '复制 Claude Code 指令');
+    assert.equal(rowMoreMenu.children[1].textContent, '修改备注');
+    assert.equal(rowMoreMenu.children[2].textContent, '手动配对 ID');
+    assert.equal(rowMoreMenu.children[rowMoreMenu.children.length - 1].textContent, '移除授权');
+    await sidebarDom.dispatchDocKeydown('Escape');
+    assert.equal(rowMoreMenu.hidden, true);
+    assert.equal(rowMoreBtn.getAttribute('aria-expanded'), 'false');
 
     // Switch to Settings tab
     assert.equal(sidebarDom.elementsById.get('settings-view').hidden, true);
@@ -1415,10 +1609,17 @@ test('sidecar-ui v0.4.0 polish: viewport-clamped ? tooltips at 320px and Sidebar
     assert.equal(sidebarDom.elementsById.get('sidebar-sessions-section').hidden, true);
     assert.equal(sidebarDom.elementsById.get('task-section').hidden, true);
 
-    // Update timeout to 1800s, then select 'custom' (45 minutes = 2700s) and toggle Stop Hook OFF + auto-install ON
-    await sidebarDom.elementsById.get('setting-timeout-select').change('1800');
-    await sidebarDom.flush();
+    // Factory default timeout is 1800s ('30 分钟（默认）'); verify changing to 900s ('15 分钟') then 'custom' (45 minutes = 2700s)
     assert.equal(getBridgeSettings(dbPath).default_timeout_sec, 1800);
+    assert.equal(sidebarDom.elementsById.get('setting-timeout-select').value, '1800');
+    const opt900 = sidebarDom.elementsById.get('setting-timeout-select').options.find(o => o.value === '900');
+    const opt1800 = sidebarDom.elementsById.get('setting-timeout-select').options.find(o => o.value === '1800');
+    assert.equal(opt900.textContent, '15 分钟');
+    assert.equal(opt1800.textContent, '30 分钟（默认）');
+
+    await sidebarDom.elementsById.get('setting-timeout-select').change('900');
+    await sidebarDom.flush();
+    assert.equal(getBridgeSettings(dbPath).default_timeout_sec, 900);
     assert.equal(sidebarDom.elementsById.get('setting-timeout-custom-row').hidden, true);
 
     await sidebarDom.elementsById.get('setting-timeout-select').change('custom');
@@ -1531,7 +1732,7 @@ test('sidecar-ui onboarding & doctor: 0-session 3-step SVG guide in Sidebar/Aux,
     assert.match(sidebarHtml, /id="onboarding-guide-card"/);
     assert.match(sidebarHtml, /<svg[^>]*class="ptmod-codex-bridge-onboard-svg"/);
     assert.match(sidebarHtml, /① 双端配置已就绪 ✓/);
-    assert.match(sidebarHtml, /② 在目标对话点「复制指令发给 Codex」/);
+    assert.match(sidebarHtml, /② 在目标对话点「复制指令 · Codex」/);
     assert.match(sidebarHtml, /③ 去 Codex 点「新建对话」粘贴发送/);
     assert.match(sidebarHtml, /首次安装插件后，请在 Codex 中新建一条对话（或重开 Codex）以加载刚写入 config\.toml 的 codex_bridge 工具/);
     assert.equal(sidebarHtml.includes('innerHTML'), false);
@@ -1671,8 +1872,12 @@ test('sidecar-ui v0.5.0: bilingual auto/zh-CN/en switching, POST /api/ping 4-hop
   });
 
   let pingCalls = [];
-  const mockPingFn = opts => {
+  let pendingPingGate = null;
+  const mockPingFn = async opts => {
     pingCalls.push(opts);
+    if (pendingPingGate) {
+      await pendingPingGate;
+    }
     return {
       ok: true,
       overall: 'pass',
@@ -1777,9 +1982,18 @@ test('sidecar-ui v0.5.0: bilingual auto/zh-CN/en switching, POST /api/ping 4-hop
     });
     await enSidebar.flush();
 
-    assert.equal(enSidebar.elementsById.get('surface-pill').textContent, 'Global Console');
+    assert.equal(enSidebar.elementsById.get('status-headline').textContent, 'Codex Bridge · 1 Sessions');
     assert.equal(enSidebar.elementsById.get('nav-tab-console').textContent, 'Console');
-    assert.equal(enSidebar.elementsById.get('header-ping-btn').textContent, 'Connectivity Ping');
+    assert.equal(enSidebar.elementsById.get('header-ping-btn').textContent, '⚡ Ping');
+    assert.equal(enSidebar.elementsById.get('filter-tab-all').textContent, 'All 2');
+    assert.equal(enSidebar.elementsById.get('filter-tab-active').textContent, 'Active 0');
+    assert.equal(enSidebar.elementsById.get('filter-tab-done').textContent, 'Done 2');
+    assert.equal(enSidebar.elementsById.get('filter-tab-cancelled').textContent, 'Cancelled 0');
+    assert.equal(enSidebar.elementsById.get('filter-tab-failed').textContent, 'Failed 0');
+    const enRow = enSidebar.elementsById.get('authorized-conv-list').children[0];
+    assert.equal(enRow.children[1].children[0].textContent, 'Open');
+    assert.equal(enRow.children[1].children[1].textContent, 'Copy Prompt');
+    assert.equal(enRow.children[1].children[2].children[1].children[0].textContent, 'Copy for Claude Code');
     assert.equal(enSidebar.elementsById.get('notif-label-saved').textContent, 'Saved');
     assert.equal(enSidebar.elementsById.get('notif-label-delivered').textContent, 'Delivered to Chat');
     assert.equal(enSidebar.elementsById.get('notif-label-processed').textContent, 'Processed by Codex');
@@ -1835,8 +2049,16 @@ test('sidecar-ui v0.5.0: bilingual auto/zh-CN/en switching, POST /api/ping 4-hop
     await enSidebar.flush();
     assert.equal(clipboardItems[clipboardItems.length - 1], bigResult);
 
-    // 6. Click One-Click Connectivity Ping in Sidebar -> calls POST /api/ping and renders 4 hops (claude_code = Skipped, overall = PASS)!
-    await enSidebar.elementsById.get('header-ping-btn').click();
+    // 6. Click One-Click Connectivity Ping in Sidebar -> async POST /api/ping never blocks concurrent GET /api/status, and renders 4 hops (claude_code = Skipped, overall = PASS)!
+    let releasePingGate;
+    pendingPingGate = new Promise(r => { releasePingGate = r; });
+    const pingClickPromise = enSidebar.elementsById.get('header-ping-btn').click();
+    await new Promise(r => setTimeout(r, 15));
+    const concurrentStatusRes = await fetch(`${base}/api/status`, { headers: authHeaders });
+    assert.equal(concurrentStatusRes.status, 200, 'GET /api/status must respond immediately while async POST /api/ping is in flight');
+    releasePingGate();
+    pendingPingGate = null;
+    await pingClickPromise;
     await enSidebar.flush();
     assert.equal(pingCalls.length, 1);
     assert.equal(enSidebar.elementsById.get('ping-result-panel').hidden, false);
@@ -1857,8 +2079,14 @@ test('sidecar-ui v0.5.0: bilingual auto/zh-CN/en switching, POST /api/ping 4-hop
       onClipboardWrite: t => clipboardItems.push(t)
     });
     await enAux.flush();
-    assert.equal(enAux.elementsById.get('copy-pairing-btn').textContent, 'Copy Prompt for Codex');
-    assert.equal(enAux.elementsById.get('copy-claude-pairing-btn').textContent, 'Copy for Claude Code');
+    assert.equal(enAux.elementsById.get('copy-pairing-btn').textContent, 'Copy · Codex');
+    assert.equal(enAux.elementsById.get('copy-claude-pairing-btn').textContent, 'Claude');
+    assert.equal(enAux.elementsById.get('edit-aux-label-btn').textContent, 'Edit Note');
+    assert.equal(enAux.elementsById.get('bind-current-btn').textContent, 'Set as Default');
+    await enAux.elementsById.get('bound-conv-uuid').click();
+    await enAux.flush();
+    assert.equal(clipboardItems[clipboardItems.length - 1], CONV_UNBOUND);
+    assert.equal(enAux.elementsById.get('feedback-toast').textContent, 'Copied full session UUID');
     // Unbound Aux Pane keeps tasks/notifications hidden while displaying CONV_UNBOUND's own ask_codex delegation!
     assert.equal(enAux.elementsById.get('task-section').hidden, true);
     assert.equal(enAux.elementsById.get('notification-section').hidden, true);
@@ -1880,7 +2108,7 @@ test('sidecar-ui v0.5.0: bilingual auto/zh-CN/en switching, POST /api/ping 4-hop
     await enAux.flush();
     assert.match(enAux.elementsById.get('pairing-box').textContent, /Connect to the following Antigravity session/);
 
-    // Clicking Copy Prompt for Codex switches client attribution back from claude-code to codex
+    // Clicking Copy · Codex switches client attribution back from claude-code to codex
     await enAux.elementsById.get('copy-pairing-btn').click();
     await enAux.flush();
     assert.equal(enAux.elementsById.get('bound-conv-codex').hidden, true);
@@ -1888,19 +2116,24 @@ test('sidecar-ui v0.5.0: bilingual auto/zh-CN/en switching, POST /api/ping 4-hop
     // 8. Switch ui_language to 'zh-CN' via Settings language selector -> persists in SQLite and switches UI & copied prompts to Chinese!
     await enSidebar.elementsById.get('nav-tab-settings').click();
     await enSidebar.flush();
+    const enOpt900 = enSidebar.elementsById.get('setting-timeout-select').options.find(o => o.value === '900');
+    const enOpt1800 = enSidebar.elementsById.get('setting-timeout-select').options.find(o => o.value === '1800');
+    assert.equal(enOpt900.textContent, '15 min');
+    assert.equal(enOpt1800.textContent, '30 min (Default)');
     await enSidebar.elementsById.get('setting-language-select').change('zh-CN');
     await enSidebar.flush();
     assert.equal(getBridgeSettings(dbPath).ui_language, 'zh-CN');
-    assert.equal(enSidebar.elementsById.get('surface-pill').textContent, '全局控制台');
-    assert.equal(enSidebar.elementsById.get('header-ping-btn').textContent, '一键连通测试 (Ping)');
+    assert.equal(enSidebar.elementsById.get('status-headline').textContent, 'Codex Bridge · 1 个活跃会话');
+    assert.equal(enSidebar.elementsById.get('header-ping-btn').textContent, '⚡ 连通测试');
     assert.equal(enSidebar.elementsById.get('ping-overall-pill').textContent, '全部连通 (PASS)');
     assert.equal(enSidebar.elementsById.get('ping-hop-list').children[3].children[1].children[1].textContent, '未安装(已跳过)');
 
     // Refresh Aux Pane -> picks up persisted ui_language = 'zh-CN' even though navigatorLanguage is 'en-US'!
     await enAux.elementsById.get('refresh-btn').click();
     await enAux.flush();
-    assert.equal(enAux.elementsById.get('copy-pairing-btn').textContent, '复制指令发给 Codex');
-    assert.equal(enAux.elementsById.get('copy-claude-pairing-btn').textContent, '复制 Claude Code 指令');
+    assert.equal(enAux.elementsById.get('copy-pairing-btn').textContent, '复制指令 · Codex');
+    assert.equal(enAux.elementsById.get('copy-claude-pairing-btn').textContent, 'Claude');
+    assert.equal(enAux.elementsById.get('edit-aux-label-btn').textContent, '修改会话备注');
   } finally {
     await ui.close();
   }

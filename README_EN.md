@@ -3,7 +3,7 @@
 [![CI](https://github.com/MOLUOGH/agy-codex-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/MOLUOGH/agy-codex-bridge/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 
-[中文文档](./README.md) | [English README](./README_EN.md) | [Quick Install](#quick-install) | [Highlights](#highlights) | [MCP Tools](#mcp-tools) | [Agent Install Guide](./docs/INSTALL_AGENT.md)
+[中文文档](./README.md) | [English README](./README_EN.md) | [Changelog](./CHANGELOG.md) | [Quick Install](#quick-install) | [Highlights](#highlights) | [MCP Tools](#mcp-tools) | [Agent Install Guide](./docs/INSTALL_AGENT.md)
 
 **Agy Codex Bridge** is a local, screenless, symmetric peer-to-peer bridge plugin connecting **Antigravity 2.38+**, **OpenAI Codex (CLI / Desktop)**, and **Claude Code**. Built purely on **built-in Node.js APIs (`>= 22.13` + `node:sqlite`) with zero external npm dependencies**, it delivers **Codex / Claude Code ⇄ Antigravity multi-turn FIFO task dispatch (`send_task`), symmetric Antigravity → Codex peer delegation (`ask_codex`), standalone three-state notifications (`notify_codex`), automatic large-payload attachment offloading (`read_attachment`), a Bilingual Web UI (`auto` / `zh-CN` / `en`) with one-click 4-hop Connectivity Ping, Stop Hook gatekeeper, and live `report_progress` heartbeats**.
 
@@ -52,7 +52,7 @@ sh ./install.sh
 ```
 
 > - **First-time tip**: After installing for the first time, **start a new chat in Codex** (or restart your Claude Code session) so it loads `codex_bridge`.
-> - **Connectivity Ping & Environment Doctor**: Click **Connectivity Ping** right inside the Aux Pane or Sidebar Console for a `< 3s` read-only 4-hop latency check (`sidecar_db`, `agentapi`, `codex`, and optional `claude_code`), or run `.\install.ps1 --doctor` / `sh ./install.sh --doctor`.
+> - **Connectivity Ping & Environment Doctor**: Click **⚡ Ping** right inside the Aux Pane or Sidebar Console for a `< 3s` non-blocking read-only 4-hop latency check (`sidecar_db`, `agentapi`, `codex`, and optional `claude_code`), or run `.\install.ps1 --doctor` / `sh ./install.sh --doctor`.
 > - Pass `--no-auto-allow-mcp` if you prefer manual MCP confirmation prompts for read-only/callback tools.
 
 ---
@@ -79,7 +79,7 @@ sh ./install.sh
 ## MCP Tools
 
 **Codex / Claude Code Role (`codex_bridge`)**:
-- `send_task` (`prompt`, `title?`, `conversation_id?`, `expected_conversation_id?`, `codex_thread_id?`, `client?`, `attachments?`, `timeout_seconds?`, `wait_seconds?`)
+- `send_task` (`prompt`, `title?`, `conversation_id?`, `expected_conversation_id?`, `codex_thread_id?`, `client?`, `attachments?`, `timeout_seconds?` [default `1800` / 30 min], `wait_seconds?`)
 - `get_result` (`task_id`, `wait_seconds?`)
 - `read_attachment` (`attachment_id`, `start_line?`, `max_lines?`, `verify_sha256?`)
 - `bind_codex_chat` (`conversation_id?`, `codex_thread_id?`, `delivery_mode?`, `codex_title?`, `codex_cwd?`, `client?`)

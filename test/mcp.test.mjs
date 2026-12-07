@@ -33,8 +33,12 @@ test('mcp: role isolation, schema argument validation, report_progress, timeout_
   assert.equal(initRes.result.protocolVersion, '2025-11-25');
   assert.equal(initRes.result.serverInfo.name, 'codex_bridge');
 
-  const codexTools = (await codexMcp.handleMessage({ jsonrpc: '2.0', id: 2, method: 'tools/list' }))
-    .result.tools.map(t => t.name);
+  const codexToolList = (await codexMcp.handleMessage({ jsonrpc: '2.0', id: 2, method: 'tools/list' })).result.tools;
+  const codexTools = codexToolList.map(t => t.name);
+  assert.match(
+    codexToolList.find(t => t.name === 'send_task').inputSchema.properties.timeout_seconds.description,
+    /Defaults to 1800 \(30 minutes\)/
+  );
   assert.deepEqual(codexTools, [
     'send_task',
     'get_result',
@@ -157,6 +161,7 @@ test('mcp: role isolation, schema argument validation, report_progress, timeout_
   assert.equal(send1.queue_position, 1);
   assert.equal(send1.timeout_seconds, 1800);
   assert.equal(send2.queue_position, 2);
+  assert.equal(send2.timeout_seconds, 1800);
 
   const progRes = JSON.parse(
     (await agyMcp.handleMessage({

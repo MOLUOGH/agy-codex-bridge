@@ -236,7 +236,7 @@ async function main() {
   }
 
   if (command === 'ping') {
-    const report = runConnectivityPing({
+    const report = await runConnectivityPing({
       ...(explicitHomePassed ? { home: paths.home } : (inferredHome ? { home: paths.home } : {})),
       codexHome: paths.codexHome,
       codexSqliteHome: paths.codexSqliteHome,

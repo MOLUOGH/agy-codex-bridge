@@ -14,7 +14,7 @@ Use this skill whenever:
 ## 1. Returning Answers & Reporting Progress (`submit_result` / `report_progress`)
 
 1. Complete the requested analysis, coding, testing, or verification task thoroughly.
-2. **Optional intermediate progress (`report_progress`)**: During long-running tasks (integration test suites, large refactors, full builds), call `report_progress` on MCP server `agy-codex-bridge_bridge` (or `codex_bridge`) to stream stage updates and automatically renew the task timeout lease:
+2. **Optional intermediate progress (`report_progress`)**: During long-running tasks (integration test suites, large refactors, full builds), call `report_progress` on MCP server `agy-codex-bridge_bridge` (or `codex_bridge`) to stream stage updates and automatically renew the task timeout lease (`send_task` defaults to `1800s` / 30 minutes when `timeout_seconds` is omitted):
    - `task_id`: exact `<uuid>` from `Task ID: <uuid>` in the incoming prompt
    - `message`: concise milestone note (e.g. `"Step 2/4: Completed unit tests, starting benchmark"`)
    - `percent`: optional integer `0..100`
@@ -70,5 +70,5 @@ Send standalone messages to an **authorized/bound Codex or Claude Code chat** wi
 ## 5. Bilingual Web UI, Connectivity Ping, & Claude Code Pairing
 
 - **Bilingual Web UI (`auto` / `zh-CN` / `en`)**: Both the Global Sidebar Console (`/sidebar`) and Conversation Aux Pane (`/`) support instant switching between `跟随系统 (Auto)`, `简体中文`, and `English`, including localized pairing prompts.
-- **One-Click Connectivity Ping**: Click **一键连通测试 (Ping)** / **Connectivity Ping** (or run `scripts/bridge.mjs ping --json`) for a `< 3s` read-only 4-hop check (`sidecar_db`, `agentapi`, `codex`, and `claude_code` — skipped cleanly on Codex-only hosts).
-- **Codex & Claude Code Pairing**: Use **复制指令发给 Codex** / **Copy Prompt for Codex** for OpenAI Codex, or **复制 Claude Code 指令** / **Copy for Claude Code** for Claude Code (`~/.claude.json` `mcpServers.codex_bridge`).
+- **One-Click Connectivity Ping**: Click **⚡ 连通测试** / **⚡ Ping** (or run `scripts/bridge.mjs ping --json`) for a `< 3s` non-blocking read-only 4-hop check (`sidecar_db`, `agentapi`, `codex`, and `claude_code` — skipped cleanly on Codex-only hosts).
+- **Codex & Claude Code Pairing**: Use **复制指令 · Codex** / **Copy · Codex** for OpenAI Codex, or **Claude** / **Copy for Claude Code** for Claude Code (`~/.claude.json` `mcpServers.codex_bridge`).

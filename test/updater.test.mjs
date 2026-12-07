@@ -312,10 +312,10 @@ test('updater & settings e2e: runtime settings, idle guard, SHA-256 verification
   });
   const dbPath = initialInstall.dbPath;
 
-  // 2. Verify bridge settings affect sendTask default timeout, Stop Hook, and MCP auto-allow hook
-  assert.equal(getBridgeSettings(dbPath).default_timeout_sec, 900);
+  // 2. Verify bridge settings affect sendTask default timeout (factory 1800s), Stop Hook, and MCP auto-allow hook
+  assert.equal(getBridgeSettings(dbPath).default_timeout_sec, 1800);
   updateBridgeSettings(dbPath, {
-    default_timeout_sec: 1800,
+    default_timeout_sec: 3600,
     stop_hook_enabled: false,
     auto_allow_mcp: false
   });
@@ -384,10 +384,10 @@ test('updater & settings e2e: runtime settings, idle guard, SHA-256 verification
   );
   assert.deepEqual(JSON.parse(hookRunOn.stdout.trim()), { decision: 'allow' });
 
-  // Queue a task without explicit timeout_seconds -> inherits 1800s from settings!
+  // Queue a task without explicit timeout_seconds -> inherits 3600s from settings!
   bindConversationDirect(dbPath, CONV_A);
   const task = await sendTask(dbPath, { prompt: 'Test settings timeout', title: 'SET-1' });
-  assert.equal(task.timeout_seconds, 1800);
+  assert.equal(task.timeout_seconds, 3600);
   assert.equal(isBridgeCompletelyIdle(dbPath), false);
 
   // Deliver task -> Stop Hook returns {} while stop_hook_enabled === false

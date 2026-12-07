@@ -46,6 +46,7 @@ import {
   collectReleaseBundle,
   encodeReleaseBundle,
   encodeReleaseZip,
+  extractChangelogSection,
   sha256Hex,
   unpackBundleToDirectory
 } from '../lib/updater.mjs';
@@ -526,6 +527,19 @@ test('release pipeline: deterministic .bundle.gz + .zip + SHA256SUMS.txt, real O
   assert.equal(existsSync(join(unzipDest, 'agy-codex-bridge', 'scripts', 'bridge.mjs')), true);
   assert.equal(existsSync(join(unzipDest, 'agy-codex-bridge', 'install.ps1')), true);
   assert.equal(existsSync(join(unzipDest, 'agy-codex-bridge', 'install.sh')), true);
+  assert.equal(existsSync(join(unzipDest, 'agy-codex-bridge', 'CHANGELOG.md')), true);
+
+  // Verify bilingual CHANGELOG.md extraction for v0.5.0-beta.1 & v0.4.0, and non-matching fallback
+  const changelogText = readFileSync(join(SOURCE_DIR, 'CHANGELOG.md'), 'utf8');
+  const notesBeta = extractChangelogSection(changelogText, 'v0.5.0-beta.1');
+  const notes040 = extractChangelogSection(changelogText, '0.4.0');
+  assert.match(notesBeta, /简体中文/);
+  assert.match(notesBeta, /English/);
+  assert.match(notesBeta, /ask_codex/);
+  assert.equal(notesBeta.includes('## [0.4.0]'), false, 'Extracted section must stop before next release header');
+  assert.match(notes040, /notify_codex/);
+  assert.equal(extractChangelogSection(changelogText, '0.5.0'), '', '0.5.0 must not match 0.5.0-beta.1');
+  assert.equal(extractChangelogSection(changelogText, 'v9.9.9'), '');
 
   // 3. Tag mismatch gate fails immediately
   const badTag = spawnSync(
@@ -598,6 +612,11 @@ test('release pipeline: deterministic .bundle.gz + .zip + SHA256SUMS.txt, real O
   const idxAttest = workflowYml.indexOf('uses: actions/attest-build-provenance@v2');
   assert.ok(idxCheckExisting > 0 && idxCheckExisting < idxAttest, 'Existing release check must precede attestation');
   assert.match(workflowYml, /if \[\[ "\$RELEASE_TAG" == \*-\* \]\]; then/);
+  assert.match(workflowYml, /RELEASE_VER="\$\{RELEASE_TAG#v\}"/);
+  assert.match(workflowYml, /extractChangelogSection/);
+  assert.match(workflowYml, /releases\/generate-notes/);
+  assert.match(workflowYml, /CREATE_FLAGS\+=\(--notes-file "\$NOTES_FILE"\)/);
+  assert.match(workflowYml, /else\s*\n\s*CREATE_FLAGS\+=\(--generate-notes\)/);
   assert.match(workflowYml, /CREATE_FLAGS\+=\(--prerelease\)/);
   assert.match(workflowYml, /CREATE_FLAGS\+=\(--draft\)/);
   assert.match(workflowYml, /refusing to overwrite published release assets or revert to draft/);
@@ -1027,7 +1046,7 @@ test('doctor Connectivity Ping (runConnectivityPing & bridge.mjs ping): <3s read
 
   // 1. Codex-only host (Claude Code NOT installed): claude_code returns 'not_installed' (skipped: true) so overall is 'pass'!
   const t0 = performance.now();
-  const pingCodexOnly = runConnectivityPing({
+  const pingCodexOnly = await runConnectivityPing({
     home,
     codexHome,
     codexSqliteHome: codexHome,
@@ -1046,6 +1065,29 @@ test('doctor Connectivity Ping (runConnectivityPing & bridge.mjs ping): <3s read
   assert.equal(pingCodexOnly.hops[2].paired_thread_found, true);
   assert.equal(pingCodexOnly.hops[3].status, 'not_installed');
   assert.equal(pingCodexOnly.hops[3].skipped, true);
+
+  // Verify runConnectivityPing uses async spawn and NEVER blocks the Node event loop while waiting on CLI subprocess!
+  const slowCodexCli = join(binDir, 'slow-codex.mjs');
+  writeFileSync(slowCodexCli, 'setTimeout(() => console.log("codex-cli 0.174.0-async"), 180);\n', 'utf8');
+  let timerTicksDuringPing = 0;
+  const tickTimer = setInterval(() => { timerTicksDuringPing++; }, 25);
+  try {
+    const asyncPingRes = await runConnectivityPing({
+      home,
+      codexHome,
+      codexSqliteHome: codexHome,
+      dbPath: inst.dbPath,
+      agentapi: mockAgentApi,
+      codexCli: slowCodexCli,
+      claudeCli: null,
+      env: { PATH: '', Path: '' }
+    });
+    assert.equal(asyncPingRes.overall, 'pass');
+    assert.match(asyncPingRes.hops[2].summary, /0\.174\.0-async/);
+    assert.ok(timerTicksDuringPing >= 2, `Expected event loop to tick >= 2 times during async ping, got ${timerTicksDuringPing}`);
+  } finally {
+    clearInterval(tickTimer);
+  }
 
   // 2. CLI `bridge.mjs ping --json` exits 0 and remains strictly read-only when DB does not exist
   const missingDb = join(dir, 'nonexistent-dir', 'bridge.sqlite3');
@@ -1072,7 +1114,7 @@ test('doctor Connectivity Ping (runConnectivityPing & bridge.mjs ping): <3s read
 
   // 3. Host with ~/.claude directory where user explicitly installed with --skip-claude -> claude_code returns 'skipped' (overall 'pass')!
   mkdirSync(join(home, '.claude'), { recursive: true });
-  const pingSkipReceipt = runConnectivityPing({
+  const pingSkipReceipt = await runConnectivityPing({
     home,
     codexHome,
     codexSqliteHome: codexHome,
@@ -1100,7 +1142,7 @@ test('doctor Connectivity Ping (runConnectivityPing & bridge.mjs ping): <3s read
     }),
     'utf8'
   );
-  const pingBrokenClaude = runConnectivityPing({
+  const pingBrokenClaude = await runConnectivityPing({
     home,
     codexHome,
     codexSqliteHome: codexHome,
