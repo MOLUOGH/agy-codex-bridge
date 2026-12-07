@@ -4,6 +4,46 @@ All notable changes to **Agy Codex Bridge** are documented in this file in both 
 
 ---
 
+## [0.5.0]
+
+### 简体中文
+
+- **双语精简双面板 Web UI（`auto` / `zh-CN` / `en`）与主题回退加固**：
+  - 全局侧边栏（`/sidebar`）与对话右侧栏（`/`）支持跟随系统、简体中文与 English 实时切换并持久化至 SQLite，同步覆盖配对提示词、三态通知徽章、自检报告与引导卡片。
+  - **瘦身无冗余首屏布局**：精简顶部单行状态栏；已配对会话自动收起引导长文，改为 `#shortUuid` 一键复制徽章与 `⋯` 折叠操作菜单（底部边缘自动向上翻转）；左侧栏支持点击任意会话行直接过滤下方队列（带实时执行/排队计数徽章）；原四宫格统计框合并为带实时计数的胶囊过滤标签。
+  - **深浅主题与 Windows 下拉框对比度修复**：在 `:root` 预置完整默认主题变量与 `color-mix` 自适应回退，并为全部 `<select>` / `<option>` 声明高对比度配色，修复 Windows Chromium 深色下拉菜单及独立渲染时的白底白字问题。
+- **非阻塞一键四跳连通测试（`POST /api/ping` & `bridge.mjs ping`）**：
+  - 全程基于异步 `spawn` 非阻塞只读探测 `sidecar_db`、`agentapi`、`codex`（含已配对 `codex_thread_id` 会话库核验）与 `claude_code`（未安装时优雅标记为已跳过，不影响纯 Codex 环境全绿通过），绝不阻塞 Sidecar HTTP 事件循环。
+- **对等反向委派（`ask_codex`）**：
+  - Antigravity 可直接调用 `ask_codex` 通过 UTF-8 标准输入流式委派代码审查或子任务给本地 `codex exec`（支持 `ephemeral` 默认无痕、`fork`、`new`、`resume`）。
+  - 安全分级与防递归守卫：`read-only` 默认免确认放行，`workspace-write` 强制交由用户审批（严禁 `danger-full-access`）；自动注入 `AGY_BRIDGE_NO_RECURSE=1` 与项目受信检查下的 MCP 禁用参数，从根源阻断双 Agent 无限乒乓递归。
+- **超长载荷自动落盘与受管附件卡片（`read_attachment`）**：
+  - `prompt > 32,000` 字符（上限 `1,000,000`）与 `result` / `notify_codex` / `ask_codex` 回复 `> 64,000` 字符（上限 `2,000,000`）自动无损落盘至 `<pluginDataDir>/attachments/YYYY-MM/` 并校验 SHA-256；双端提供 `read_attachment` 按行/字符安全分页读取，Web UI 内置交互式附件卡片（支持 `>512KB` 全文展开/复制、路径复制与孤儿文件清理）。
+- **Claude Code 横向兼容 + 默认任务超时提升至 30 分钟（`1800s`）**：
+  - 安装器自动探测或通过 `--claude` / `--skip-claude` / `--claude-config` 原子化维护 `~/.claude.json` 中的 `mcpServers.codex_bridge`（损坏 JSON 严格拒绝覆盖），支持 `Codex → Agy` / `Claude Code → Agy` 来源徽章与专属配对指令；`send_task` 默认超时提升至 `1800s`（30 分钟）。
+- **更贴心的热更新体验（单次预约空闲更新 + Markdown 更新说明 + 顶部提醒条）**：
+  - 当队列仍有执行/排队任务时点击「立即更新」，除右下角固定悬浮 Toast 外，按钮下方直接展示当前忙碌计数并提供 **「⏱ 任务完成后自动更新本次版本」** 一键预约按钮（支持随时取消，任务清零后 3 秒内自动校验 SHA-256 并热重载，不改动全局自动更新开关）。
+  - 内置纯 DOM（零 `innerHTML`）安全 Markdown 渲染器排版展示更新说明，并在检测到新版本时于控制台与右侧栏顶部展示可关闭的快捷更新提醒条。
+
+### English
+
+- **Decluttered Bilingual Dual-Pane Web UI (`auto` / `zh-CN` / `en`) & Theme Hardening**:
+  - Instant switching between **System Default (Auto)**, **简体中文**, and **English** persisted in SQLite across the Global Sidebar Console (`/sidebar`), Conversation Aux Pane (`/`), diagnostics, and 1-to-1 pairing prompts.
+  - **Streamlined Above-the-Fold Layout**: Single-line header, clickable `#shortUuid` copy badges, viewport-aware `⋯` overflow menus, click-to-filter session rows with live `run / queue` badges, and count-bearing filter pills replacing the 4-column stat grid.
+  - **Theme Fallback & Windows `<select>` Contrast Fix**: Complete `:root` CSS custom property defaults, `color-mix` adaptive accents, and explicit `<select>` / `<option>` dark styling eliminate white-on-white dropdowns and standalone light-background flashes.
+- **Non-Blocking 4-Hop Connectivity Ping (`POST /api/ping` & `bridge.mjs ping`)**:
+  - Async `spawn`-based read-only latency check across `sidecar_db`, `agentapi`, `codex` (including paired thread lookup), and `claude_code` (cleanly marked `Skipped` when not installed), never blocking the Sidecar HTTP event loop.
+- **Symmetric Peer Delegation (`ask_codex`)**:
+  - Stream prompts over UTF-8 stdin from Antigravity to `codex exec` (`ephemeral` default, `fork`, `new`, `resume`) with `read-only` vs user-approved `workspace-write` sandboxing and anti-recursion guards (`AGY_BRIDGE_NO_RECURSE=1`).
+- **Automatic Large-Payload Offloading & Attachment Cards (`read_attachment`)**:
+  - Losslessly offloads prompts `> 32K` chars (up to `1M`) and results/notifications/`ask_codex` replies `> 64K` chars (up to `2M`) to SHA-256 verified files under `<pluginDataDir>/attachments/YYYY-MM/`, with line/char-paginated `read_attachment`, interactive Web UI Attachment Cards (`>512KB` full-content support), and automatic orphan cleanup.
+- **Claude Code Compatibility & 30-Minute (`1800s`) Default Task Timeout**:
+  - Auto-detects Claude Code (`~/.claude.json`) or accepts `--claude` / `--skip-claude` / `--claude-config` installer & uninstaller flags with atomic `mcpServers.codex_bridge` registration (refusing to overwrite corrupt JSON), `client_kind` attribution badges, dedicated Claude Code pairing prompts, and an `1800s` (30 min) default `send_task` timeout.
+- **Seamless In-App Update UX (One-Shot Queue-When-Idle + Safe Markdown Notes + Top Banner)**:
+  - Clicking **Install Update** while bridge tasks are active/queued shows exact busy counts inline with a one-click **`⏱ Update Once Tasks Finish`** scheduler (`POST /api/updates/queue-idle`, cancellable anytime, auto-installing within 3s of idle without changing global auto-update settings), pure-DOM (`0` `innerHTML`) formatted Markdown release notes, a dismissible top new-version banner, and a fixed bottom-right floating toast.
+
+---
+
 ## [0.5.0-beta.2]
 
 ### 简体中文

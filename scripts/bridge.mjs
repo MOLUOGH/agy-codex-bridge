@@ -43,7 +43,7 @@ function readVersion() {
     const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
     if (typeof pkg?.version === 'string' && pkg.version.trim()) return pkg.version.trim();
   } catch {}
-  return '0.5.0-beta.1';
+  return '0.5.0';
 }
 
 function parseCliIntegerOption(rawVal, flagName) {

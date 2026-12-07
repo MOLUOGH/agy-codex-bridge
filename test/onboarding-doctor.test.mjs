@@ -532,16 +532,26 @@ test('release pipeline: deterministic .bundle.gz + .zip + SHA256SUMS.txt, real O
   assert.equal(existsSync(join(unzipDest, 'agy-codex-bridge', 'install.sh')), true);
   assert.equal(existsSync(join(unzipDest, 'agy-codex-bridge', 'CHANGELOG.md')), true);
 
-  // Verify bilingual CHANGELOG.md extraction for v0.5.0-beta.1 & v0.4.0, and non-matching fallback
+  // Verify bilingual CHANGELOG.md extraction for v0.5.0, v0.5.0-beta.1 & v0.4.0, and non-matching prefix boundary
   const changelogText = readFileSync(join(SOURCE_DIR, 'CHANGELOG.md'), 'utf8');
+  const notes050 = extractChangelogSection(changelogText, 'v0.5.0');
   const notesBeta = extractChangelogSection(changelogText, 'v0.5.0-beta.1');
   const notes040 = extractChangelogSection(changelogText, '0.4.0');
+  assert.match(notes050, /简体中文/);
+  assert.match(notes050, /English/);
+  assert.match(notes050, /ask_codex/);
+  assert.match(notes050, /queue-idle/);
+  assert.equal(notes050.includes('## [0.5.0-beta.2]'), false, 'Extracted v0.5.0 section must stop before next release header');
   assert.match(notesBeta, /简体中文/);
   assert.match(notesBeta, /English/);
   assert.match(notesBeta, /ask_codex/);
   assert.equal(notesBeta.includes('## [0.4.0]'), false, 'Extracted section must stop before next release header');
   assert.match(notes040, /notify_codex/);
-  assert.equal(extractChangelogSection(changelogText, '0.5.0'), '', '0.5.0 must not match 0.5.0-beta.1');
+  assert.equal(
+    extractChangelogSection('## [0.6.0-beta.1]\n- Beta note\n', '0.6.0'),
+    '',
+    'Stable version must never false-match a prerelease header sharing the same numeric prefix'
+  );
   assert.equal(extractChangelogSection(changelogText, 'v9.9.9'), '');
 
   // 3. Tag mismatch gate fails immediately

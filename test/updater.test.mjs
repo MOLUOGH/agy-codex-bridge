@@ -825,8 +825,22 @@ test('updater v0.5.0-beta.2: queueInstallWhenIdle schedules one-shot install whi
   let busy = true;
   let installedTarget = null;
 
+  const targetVer = '0.5.0-beta.2';
   const baseBundle = collectReleaseBundle(SOURCE_DIR);
-  baseBundle.version = '0.5.0-beta.2';
+  baseBundle.version = targetVer;
+  for (const entry of baseBundle.files) {
+    if (entry.path === 'package.json' || entry.path === 'plugin.json' || entry.path === 'sidecars/bridge/sidecar.json') {
+      const obj = JSON.parse(Buffer.from(entry.data, 'base64').toString('utf8'));
+      if (entry.path === 'sidecars/bridge/sidecar.json') {
+        obj.env = { ...(obj.env || {}), AGY_CODEX_BRIDGE_VERSION: targetVer };
+      } else {
+        obj.version = targetVer;
+      }
+      const nextBytes = Buffer.from(JSON.stringify(obj, null, 2) + '\n', 'utf8');
+      entry.data = nextBytes.toString('base64');
+      entry.sha256 = sha256Hex(nextBytes);
+    }
+  }
   const encoded = encodeReleaseBundle(baseBundle);
 
   const mgr = createPluginUpdateManager({
