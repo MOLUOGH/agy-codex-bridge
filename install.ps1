@@ -6,7 +6,7 @@ param(
 $ErrorActionPreference = 'Stop'
 
 $fastCandidates = @()
-foreach ($nc in @(Get-Command node -CommandType Application -ErrorAction SilentlyContinue)) {
+foreach ($nc in @(Get-Command node -CommandType Application -All -ErrorAction SilentlyContinue)) {
   if ($nc -and $nc.Source -and ([string]$nc.Source -match '\.(?:exe|com|cmd|bat)$')) {
     $fastCandidates += @{ Path = [string]$nc.Source; Electron = $false }
   }
@@ -209,12 +209,13 @@ if (-not $selected) {
 }
 
 [string[]]$extraArgs = if ($null -ne $Arguments) { @($Arguments) } else { @() }
-if ($Mode -eq 'Install' -and $extraArgs.Length -gt 0 -and ($extraArgs[0] -eq '--doctor' -or $extraArgs[0] -eq 'doctor')) {
-  $Mode = 'Doctor'
-  if ($extraArgs.Length -gt 1) {
-    [string[]]$extraArgs = @($extraArgs[1..($extraArgs.Length - 1)])
-  } else {
-    [string[]]$extraArgs = @()
+if ($Mode -eq 'Install' -and $extraArgs.Length -gt 0) {
+  if ($extraArgs[0] -eq '--uninstall') {
+    $Mode = 'Uninstall'
+    $extraArgs = if ($extraArgs.Length -gt 1) { [string[]]@($extraArgs[1..($extraArgs.Length - 1)]) } else { [string[]]@() }
+  } elseif ($extraArgs[0] -eq '--doctor' -or $extraArgs[0] -eq 'doctor') {
+    $Mode = 'Doctor'
+    $extraArgs = if ($extraArgs.Length -gt 1) { [string[]]@($extraArgs[1..($extraArgs.Length - 1)]) } else { [string[]]@() }
   }
 }
 
@@ -256,102 +257,125 @@ function Format-Win32Arg([string]$arg) {
   return $sb.ToString()
 }
 
-# For native .exe runtimes (node.exe / Antigravity.exe), launch via ProcessStartInfo and forward
-# raw UTF-8 streams directly when redirected (immune to headless ERROR_INVALID_HANDLE on
-# [Console]::OutputEncoding and CP437/CP1252 mojibake) without mutating caller env vars.
-if ([string]$selected.Path -notmatch '\.(?:cmd|bat)$') {
-  $psi = New-Object System.Diagnostics.ProcessStartInfo
+function Format-CmdArg([string]$arg) {
+  if ($null -eq $arg -or $arg.Length -eq 0) { return '""' }
+  if ($arg -notmatch '[\s"&|<>^()!%;,=]') { return $arg }
+  $sb = New-Object System.Text.StringBuilder
+  [void]$sb.Append('"')
+  $bsCount = 0
+  for ($i = 0; $i -lt $arg.Length; $i++) {
+    $ch = $arg[$i]
+    if ($ch -eq '\') {
+      $bsCount++
+    } elseif ($ch -eq '"') {
+      if ($bsCount -gt 0) { [void]$sb.Append('\', $bsCount * 2); $bsCount = 0 }
+      [void]$sb.Append('\"')
+    } else {
+      if ($bsCount -gt 0) { [void]$sb.Append('\', $bsCount); $bsCount = 0 }
+      [void]$sb.Append($ch)
+    }
+  }
+  if ($bsCount -gt 0) { [void]$sb.Append('\', $bsCount * 2) }
+  [void]$sb.Append('"')
+  return $sb.ToString()
+}
+
+# Launch both native .exe runtimes and .cmd/.bat shims via ProcessStartInfo with explicit UTF-8
+# StreamReaders so caller env vars are never mutated, headless FreeConsole() runners cannot
+# corrupt Unicode via OEM CP437/CP936, and PowerShell pipelines ($x = & install.ps1 / | Out-Null) work.
+$psi = New-Object System.Diagnostics.ProcessStartInfo
+$isBatchRuntime = ([string]$selected.Path -match '\.(?:cmd|bat)$')
+if ($isBatchRuntime) {
+  $comSpec = if ($env:ComSpec) { $env:ComSpec } else { 'cmd.exe' }
+  $psi.FileName = $comSpec
+  [string[]]$batchArgs = @([string]$selected.Path, [string]$scriptPath) + $childArgs
+  $innerCmd = (($batchArgs | ForEach-Object { Format-CmdArg ([string]$_) }) -join ' ')
+  $psi.Arguments = '/d /s /c "' + $innerCmd + '"'
+} else {
   $psi.FileName = [string]$selected.Path
   [string[]]$allArgs = @([string]$scriptPath) + $childArgs
   $psi.Arguments = (($allArgs | ForEach-Object { Format-Win32Arg ([string]$_) }) -join ' ')
-  $psi.WorkingDirectory = (Get-Location).ProviderPath
-  $psi.UseShellExecute = $false
-  $psi.CreateNoWindow = $true
-  $psi.RedirectStandardOutput = $true
-  $psi.RedirectStandardError = $true
-  if ($selected.Electron) { $psi.EnvironmentVariables['ELECTRON_RUN_AS_NODE'] = '1' }
-  $psi.EnvironmentVariables['NODE_NO_WARNINGS'] = '1'
-  $psi.EnvironmentVariables['NODE_USE_ENV_PROXY'] = '0'
+}
+$psi.WorkingDirectory = (Get-Location).ProviderPath
+$psi.UseShellExecute = $false
+$psi.CreateNoWindow = $true
+$psi.RedirectStandardOutput = $true
+$psi.RedirectStandardError = $true
+if ($selected.Electron) { $psi.EnvironmentVariables['ELECTRON_RUN_AS_NODE'] = '1' }
+$psi.EnvironmentVariables['NODE_NO_WARNINGS'] = '1'
+$psi.EnvironmentVariables['NODE_USE_ENV_PROXY'] = '0'
 
-  $proc = [System.Diagnostics.Process]::Start($psi)
-  $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-  $outRedirected = [Console]::IsOutputRedirected
-  $errRedirected = [Console]::IsErrorRedirected
-  $outDst = $null
-  $errDst = $null
-  $outReader = $null
-  $errReader = $null
-  try {
-    if ($outRedirected) {
-      $outDst = [Console]::OpenStandardOutput()
-      $tOut = $proc.StandardOutput.BaseStream.CopyToAsync($outDst)
-    } else {
-      $outReader = New-Object System.IO.StreamReader($proc.StandardOutput.BaseStream, $utf8NoBom)
-      $tOut = $outReader.ReadToEndAsync()
-    }
-    if ($errRedirected) {
-      $errDst = [Console]::OpenStandardError()
-      $tErr = $proc.StandardError.BaseStream.CopyToAsync($errDst)
-    } else {
-      $errReader = New-Object System.IO.StreamReader($proc.StandardError.BaseStream, $utf8NoBom)
-      $tErr = $errReader.ReadToEndAsync()
-    }
-    $proc.WaitForExit()
-    $tOut.Wait()
-    $tErr.Wait()
-    if ($outRedirected) {
-      $outDst.Flush()
-    } elseif ($tOut.Result) {
-      [Console]::Out.Write($tOut.Result)
-    }
-    if ($errRedirected) {
-      $errDst.Flush()
-    } elseif ($tErr.Result) {
-      [Console]::Error.Write($tErr.Result)
-    }
-    $exitCode = [int]$proc.ExitCode
-  } finally {
-    if ($outReader) { try { $outReader.Dispose() } catch {} }
-    if ($errReader) { try { $errReader.Dispose() } catch {} }
-    try { $proc.Dispose() } catch {}
-  }
-  exit $exitCode
+$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+$proc = [System.Diagnostics.Process]::Start($psi)
+$outReader = $null
+$errReader = $null
+$outText = ''
+$errText = ''
+$exitCode = 0
+try {
+  $outReader = New-Object System.IO.StreamReader($proc.StandardOutput.BaseStream, $utf8NoBom)
+  $errReader = New-Object System.IO.StreamReader($proc.StandardError.BaseStream, $utf8NoBom)
+  $tOut = $outReader.ReadToEndAsync()
+  $tErr = $errReader.ReadToEndAsync()
+  $proc.WaitForExit()
+  $tOut.Wait()
+  $tErr.Wait()
+  $outText = $tOut.Result
+  $errText = $tErr.Result
+  $exitCode = [int]$proc.ExitCode
+} finally {
+  if ($outReader) { try { $outReader.Dispose() } catch {} }
+  if ($errReader) { try { $errReader.Dispose() } catch {} }
+  try { $proc.Dispose() } catch {}
 }
 
-$prevElectronFinal = $env:ELECTRON_RUN_AS_NODE
-$prevNoWarnFinal = $env:NODE_NO_WARNINGS
-$prevUseProxyFinal = $env:NODE_USE_ENV_PROXY
-$prevEapFinal = $ErrorActionPreference
+$invLine = [string]$MyInvocation.Line
+$invPrefix = if ($invLine -and $MyInvocation.OffsetInLine -gt 1) {
+  $invLine.Substring(0, [Math]::Min($invLine.Length, $MyInvocation.OffsetInLine - 1))
+} else { '' }
+$isPsCaptured = (($MyInvocation.PipelineLength -gt 1) -and (-not [string]::IsNullOrWhiteSpace($invLine))) -or ($invPrefix -match '(?:=|\()\s*$')
+
 $prevConsoleOutEnc = $null
+$utf8ConsoleReady = $false
 try {
-  try {
+  if ([Console]::OutputEncoding.CodePage -eq 65001) {
+    $utf8ConsoleReady = $true
+  } else {
     $prevConsoleOutEnc = [Console]::OutputEncoding
-    [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
-  } catch {}
-  if ($selected.Electron) { $env:ELECTRON_RUN_AS_NODE = '1' }
-  $env:NODE_NO_WARNINGS = '1'
-  $env:NODE_USE_ENV_PROXY = '0'
-  # Temporarily set Continue so Windows PowerShell 5.1 does not abort on stderr lines with 2>&1,
-  # while piping output so GUI-subsystem Electron binaries attach stdio pipes and block until exit.
-  $ErrorActionPreference = 'Continue'
-  & ([string]$selected.Path) $scriptPath @childArgs 2>&1 | ForEach-Object {
-    if ($_ -is [System.Management.Automation.ErrorRecord]) {
-      [Console]::Error.WriteLine($_.Exception.Message)
+    [Console]::OutputEncoding = $utf8NoBom
+    $utf8ConsoleReady = ([Console]::OutputEncoding.CodePage -eq 65001)
+  }
+} catch {}
+
+try {
+  if ($outText) {
+    if ([Console]::IsOutputRedirected -and -not $utf8ConsoleReady -and -not $isPsCaptured) {
+      # Headless redirected execution without a Win32 console handle (e.g. CI service / FreeConsole()):
+      # write raw UTF-8 bytes directly to STD_OUTPUT_HANDLE so CP437/CP936 cannot corrupt Unicode.
+      $outBytes = $utf8NoBom.GetBytes($outText)
+      $outDst = [Console]::OpenStandardOutput()
+      $outDst.Write($outBytes, 0, $outBytes.Length)
+      $outDst.Flush()
     } else {
-      [Console]::Out.WriteLine("$_")
+      $trimmedOut = $outText -replace '\r?\n$', ''
+      foreach ($line in ($trimmedOut -split '\r?\n')) {
+        Write-Output $line
+      }
     }
   }
-  $exitCode = if ($null -ne $LASTEXITCODE) { [int]$LASTEXITCODE } else { 0 }
-  exit $exitCode
+  if ($errText) {
+    if ([Console]::IsErrorRedirected) {
+      $errBytes = $utf8NoBom.GetBytes($errText)
+      $errDst = [Console]::OpenStandardError()
+      $errDst.Write($errBytes, 0, $errBytes.Length)
+      $errDst.Flush()
+    } else {
+      [Console]::Error.Write($errText)
+    }
+  }
 } finally {
   if ($null -ne $prevConsoleOutEnc) {
     try { [Console]::OutputEncoding = $prevConsoleOutEnc } catch {}
   }
-  $ErrorActionPreference = $prevEapFinal
-  if ($null -eq $prevElectronFinal) { Remove-Item Env:\ELECTRON_RUN_AS_NODE -ErrorAction SilentlyContinue }
-  else { $env:ELECTRON_RUN_AS_NODE = $prevElectronFinal }
-  if ($null -eq $prevNoWarnFinal) { Remove-Item Env:\NODE_NO_WARNINGS -ErrorAction SilentlyContinue }
-  else { $env:NODE_NO_WARNINGS = $prevNoWarnFinal }
-  if ($null -eq $prevUseProxyFinal) { Remove-Item Env:\NODE_USE_ENV_PROXY -ErrorAction SilentlyContinue }
-  else { $env:NODE_USE_ENV_PROXY = $prevUseProxyFinal }
 }
+exit $exitCode

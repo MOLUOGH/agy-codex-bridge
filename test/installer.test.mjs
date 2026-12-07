@@ -76,7 +76,7 @@ function withTempDir(fn) {
   const dir = mkdtempSync(join(tmpdir(), 'agy-bridge-install-test-'));
   return Promise.resolve()
     .then(() => fn(dir))
-    .finally(() => rmSync(dir, { recursive: true, force: true }));
+    .finally(() => rmSync(dir, { recursive: true, force: true, maxRetries: 6, retryDelay: 50 }));
 }
 
 test('installer: migrates prototype configs + SQLite, pre-authorizes MCP grants optionally, preserves unrelated Antigravity/Codex configs, and uninstalls cleanly', () => withTempDir(async dir => {
@@ -1104,6 +1104,30 @@ test('installer hardening (H3, M1, M2, M7, L1): PID identity check, cross-platfo
     assert.equal(psEnvCheck.status, 0, psEnvCheck.stderr || psEnvCheck.stdout);
     assert.match(psEnvCheck.stdout, /INSTALL_EXIT=0/);
     assert.match(psEnvCheck.stdout, /PROXY_AFTER=1/);
+    assert.equal(
+      psEnvCheck.stdout.includes('"pluginId"'),
+      false,
+      'install.ps1 output must respect PowerShell pipeline | Out-Null'
+    );
+
+    // Verify in-session PowerShell variable capture (`$res = & install.ps1 ... --json | ConvertFrom-Json`)
+    const capHome = join(dir, 'ps-capture-home');
+    const capCodex = join(capHome, '.codex');
+    mkdirSync(capCodex, { recursive: true });
+    const escPsCap = s => String(s).replaceAll("'", "''");
+    const psCapCheck = spawnSync(
+      'powershell.exe',
+      [
+        '-NoProfile',
+        '-ExecutionPolicy',
+        'Bypass',
+        '-Command',
+        `$r = & '${escPsCap(join(SOURCE_DIR, 'install.ps1'))}' --home '${escPsCap(capHome)}' --codex-home '${escPsCap(capCodex)}' --skip-codex --json; $o = ($r -join "\`n") | ConvertFrom-Json; Write-Output ("CAPTURED_ID=" + $o.pluginId)`
+      ],
+      { encoding: 'utf8', windowsHide: true, timeout: 25000 }
+    );
+    assert.equal(psCapCheck.status, 0, psCapCheck.stderr || psCapCheck.stdout);
+    assert.equal(psCapCheck.stdout.trim(), 'CAPTURED_ID=agy-codex-bridge');
 
     // 6. Multi-node PATH array bug & headless FreeConsole() UTF-8 regression guards for install.ps1
     const multiNode1 = join(dir, 'multi-node-old');
@@ -1180,7 +1204,7 @@ test('installer hardening (H3, M1, M2, M7, L1): PID identity check, cross-platfo
         '-EncodedCommand',
         Buffer.from(headlessCmd, 'utf16le').toString('base64')
       ],
-      { encoding: 'utf8', windowsHide: true, timeout: 25000 }
+      { encoding: 'utf8', windowsHide: true, timeout: 30000 }
     );
     assert.equal(headlessRes.status, 0, `Headless install.ps1 failed: ${headlessRes.stderr || headlessRes.stdout}`);
     const headlessJson = JSON.parse(headlessRes.stdout.trim().split(/\r?\n/).pop());
@@ -1189,5 +1213,48 @@ test('installer hardening (H3, M1, M2, M7, L1): PID identity check, cross-platfo
       join(resolve(headlessHome), '.gemini', 'config', 'plugins', 'agy-codex-bridge')
     );
     assert.equal(existsSync(join(headlessJson.installDir, '.agy-install.json')), true);
+
+    // Headless FreeConsole() UTF-8 round-trip guard for .cmd runtime shim with spaces + non-OEM CJK/Korean (`中 3` triggers CP936 trail corruption without ProcessStartInfo UTF-8 StreamReader)
+    const headlessCmdHome = join(dir, 'headless_cmd_软件_한국어_中 3');
+    const headlessCmdCodex = join(headlessCmdHome, '.codex');
+    mkdirSync(headlessCmdCodex, { recursive: true });
+    const headlessBatPs = [
+      'Add-Type -Name AgyK32B -Namespace AgyWB -MemberDefinition \'[DllImport("kernel32.dll")] public static extern bool FreeConsole();\'',
+      '[AgyWB.AgyK32B]::FreeConsole() | Out-Null',
+      `& '${escPs(join(SOURCE_DIR, 'install.ps1'))}' --home '${escPs(headlessCmdHome)}' --codex-home '${escPs(headlessCmdCodex)}' --skip-codex --json`
+    ].join('; ');
+    const headlessBatRes = spawnSync(
+      'powershell.exe',
+      [
+        '-NoProfile',
+        '-ExecutionPolicy',
+        'Bypass',
+        '-EncodedCommand',
+        Buffer.from(headlessBatPs, 'utf16le').toString('base64')
+      ],
+      {
+        encoding: 'utf8',
+        windowsHide: true,
+        timeout: 30000,
+        env: {
+          ...process.env,
+          AGY_TEST_EXEC: process.execPath,
+          ANTIGRAVITY_APP_DATA_DIR: '',
+          ANTIGRAVITY_SIDECAR_APP_DATA_DIR: '',
+          ANTIGRAVITY_EXECUTABLE_DATA_DIR: '',
+          ANTIGRAVITY_AGENTAPI_EXE: '',
+          LOCALAPPDATA: join(dir, 'multi-empty-local'),
+          APPDATA: join(dir, 'multi-empty-roaming'),
+          PATH: `${multiNode1};${multiNode2};${sysRoot}\\System32;${sysRoot};${sysRoot}\\System32\\Wbem;${sysRoot}\\System32\\WindowsPowerShell\\v1.0`
+        }
+      }
+    );
+    assert.equal(headlessBatRes.status, 0, `Headless .cmd install.ps1 failed: ${headlessBatRes.stderr || headlessBatRes.stdout}`);
+    const headlessBatJson = JSON.parse(headlessBatRes.stdout.trim().split(/\r?\n/).pop());
+    assert.equal(
+      headlessBatJson.installDir,
+      join(resolve(headlessCmdHome), '.gemini', 'config', 'plugins', 'agy-codex-bridge')
+    );
+    assert.equal(existsSync(join(headlessBatJson.installDir, '.agy-install.json')), true);
   }
 }));

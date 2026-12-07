@@ -94,7 +94,7 @@ function createRunnableMockAntigravityDir(targetDir) {
     copyFileSync(process.execPath, targetExe);
   }
   return () => {
-    try { rmSync(targetDir, { recursive: true, force: true }); } catch {}
+    try { rmSync(targetDir, { recursive: true, force: true, maxRetries: 6, retryDelay: 50 }); } catch {}
   };
 }
 
@@ -827,6 +827,9 @@ test('doctor TOML edge cases & Windows non-ASCII custom-drive discovery + hook w
             ANTIGRAVITY_APP_DATA_DIR: '',
             ANTIGRAVITY_SIDECAR_APP_DATA_DIR: '',
             ANTIGRAVITY_EXECUTABLE_DATA_DIR: '',
+            ANTIGRAVITY_AGENTAPI_EXE: '',
+            LOCALAPPDATA: join(dir, 'empty-local'),
+            APPDATA: join(dir, 'empty-roaming'),
             PATH: `${sysRoot}\\System32;${sysRoot};${sysRoot}\\System32\\Wbem;${sysRoot}\\System32\\WindowsPowerShell\\v1.0`
           }
         }
@@ -856,6 +859,9 @@ test('doctor TOML edge cases & Windows non-ASCII custom-drive discovery + hook w
           timeout: 20000,
           env: {
             ...cleanDocEnv,
+            ANTIGRAVITY_AGENTAPI_EXE: '',
+            LOCALAPPDATA: join(dir, 'empty-local'),
+            APPDATA: join(dir, 'empty-roaming'),
             USERPROFILE: bracketHome,
             HOME: bracketHome,
             CODEX_HOME: bracketCodexHome,
