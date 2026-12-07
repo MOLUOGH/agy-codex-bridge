@@ -117,7 +117,7 @@ test('sidecar-ui: enforces token auth, serves safe HTML/preload, and supports bi
     assert.match(html, /__ANTIGRAVITY_SIDECAR_CONFIG__/);
 
     // CSS regression assertions: Windows Chromium dark-mode <select> + <option> white-on-white fix & outer horizontal padding >= 14px
-    assert.match(html, /:root\s*\{\s*color-scheme:\s*dark;/);
+    assert.match(html, /:root\s*\{\s*color-scheme:\s*dark;[\s\S]*?--background:\s*#09090b;[\s\S]*?--foreground:\s*#f4f4f5;/);
     assert.match(html, /\.ptmod-codex-bridge-select\s*\{[\s\S]*?color-scheme:\s*dark;/);
     assert.match(
       html,
