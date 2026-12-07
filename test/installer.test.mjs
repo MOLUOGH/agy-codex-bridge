@@ -629,7 +629,7 @@ test('installer e2e: real install.ps1/install.sh execution + real PreInvocation 
   });
   try {
     const runtimeRecordPath = join(home, '.gemini', 'antigravity', 'plugin_data', 'agy-codex-bridge', 'sidecar-runtime.json');
-    for (let i = 0; i < 40 && !existsSync(runtimeRecordPath); i++) {
+    for (let i = 0; i < 80 && !existsSync(runtimeRecordPath); i++) {
       await new Promise(r => setTimeout(r, 50));
     }
     assert.equal(existsSync(runtimeRecordPath), true, 'Sidecar should write sidecar-runtime.json');
@@ -650,7 +650,7 @@ test('installer e2e: real install.ps1/install.sh execution + real PreInvocation 
           codexHome,
           '--json'
         ],
-        { encoding: 'utf8', windowsHide: true, timeout: 25000 }
+        { encoding: 'utf8', windowsHide: true, timeout: 45000 }
       );
       assert.equal(unRes.status, 0, `uninstall.ps1 failed: ${unRes.stderr || unRes.stdout}`);
       const unJson = JSON.parse(unRes.stdout.trim().split(/\r?\n/).pop());

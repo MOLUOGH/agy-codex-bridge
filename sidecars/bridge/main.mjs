@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { PLUGIN_ID, inferHomeFromInstalledScript, resolvePaths } from '../../lib/paths.mjs';
+import { PLUGIN_ID, atomicWriteJson, inferHomeFromInstalledScript, resolvePaths } from '../../lib/paths.mjs';
 import { startBridgeWebUi } from '../../lib/sidecar-ui.mjs';
 import { getBridgeSettings, isBridgeCompletelyIdle } from '../../lib/store.mjs';
 import { createPluginUpdateManager } from '../../lib/updater.mjs';
@@ -51,10 +51,10 @@ function isPluginActive(paths) {
 function writeRuntimeRecord(runtimePath) {
   try {
     mkdirSync(dirname(runtimePath), { recursive: true });
-    writeFileSync(
+    atomicWriteJson(
       runtimePath,
-      `${JSON.stringify({ pid: process.pid, startedAt: Date.now(), execPath: process.execPath, script: THIS_FILE })}\n`,
-      { encoding: 'utf8', mode: 0o600 }
+      { pid: process.pid, startedAt: Date.now(), execPath: process.execPath, script: THIS_FILE },
+      { mode: 0o600 }
     );
   } catch {}
 }
