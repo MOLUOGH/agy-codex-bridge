@@ -19,7 +19,7 @@
     "enabled": true,
     "PreToolUse": [
       {
-        "matcher": "mcp_tool|call_mcp_tool|mcp_(?:agy[-_]codex[-_]bridge_bridge|codex_bridge)_(?:submit_result|report_progress|notify_codex|get_notification|get_status)",
+        "matcher": "mcp_tool|call_mcp_tool|mcp_(?:agy[-_]codex[-_]bridge_bridge|codex_bridge)_(?:submit_result|report_progress|notify_codex|get_notification|get_status|read_attachment|ask_codex)",
         "hooks": [
           {
             "type": "command",

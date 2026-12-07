@@ -1,14 +1,15 @@
 {
   "name": "agy-codex-bridge",
   "displayName": "Codex Bridge",
-  "version": "0.4.0",
-  "description": "Local screenless Codex <-> Antigravity bridge with multi-turn FIFO queueing, standalone notify_codex three-state upstream notifications, Stop Hook gatekeeper, live progress heartbeats, global Sidebar console, and conversation-scoped Aux Pane.",
+  "version": "0.5.0-beta.1",
+  "description": "Local screenless Codex / Claude Code <-> Antigravity bridge with bilingual Web UI, connectivity ping, symmetric ask_codex delegation, large-payload attachment offloading, multi-turn FIFO queueing, and notify_codex three-state notifications.",
   "logo": "assets/logo.svg",
   "homepage": "https://github.com/MOLUOGH/agy-codex-bridge#readme",
   "repository": "https://github.com/MOLUOGH/agy-codex-bridge",
   "suggestedPrompts": [
     "Check the current Codex Bridge binding status and task queue",
     "Bind this conversation to Codex Bridge",
+    "Ask Codex in read-only mode to review the current changes via ask_codex",
     "Send a standalone notification to the paired Codex chat"
   ]
 }

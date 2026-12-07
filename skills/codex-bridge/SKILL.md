@@ -1,61 +1,74 @@
 ---
 name: codex-bridge
-description: Handle incoming tasks dispatched from OpenAI Codex via Agy Codex Bridge, return answers through submit_result, report long-task progress via report_progress, send standalone three-state notifications to bound Codex chats via notify_codex, bind/pair conversations, or inspect bridge binding & queue status.
+description: Symmetric peer-to-peer bridge for Antigravity, OpenAI Codex, and Claude Code — handle incoming tasks via submit_result & report_progress, delegate reviews/tasks to Codex CLI via ask_codex, send standalone three-state notifications via notify_codex, inspect large offloaded payloads via read_attachment, or pair/diagnose conversations.
 ---
 
-# Agy Codex Bridge Skill
+# Agy Codex Bridge Skill (`v0.5.0`)
 
-Use this skill whenever an incoming user message starts with `Task from Codex. Task ID: <uuid>`, when you need to proactively notify a bound/authorized Codex chat via `notify_codex` (even without an active `task_id`), when the user asks to bind, pair, or unbind a conversation for Codex Bridge, or when the user asks to inspect the Codex Bridge status/queue/notifications.
+Use this skill whenever:
+- An incoming user message starts with `Task from Codex. Task ID: <uuid>` (dispatched from OpenAI Codex or Claude Code);
+- You want to delegate an independent second-opinion review, audit, or task from Antigravity to OpenAI Codex CLI via `ask_codex`;
+- A prompt, result, notification, or `ask_codex` response offloaded large text (`>32K` / `>64K`) to a managed attachment and you need line-paginated inspection via `read_attachment`;
+- You need to proactively notify a bound/authorized Codex or Claude Code chat via `notify_codex` (without an active `task_id`), or inspect/pair conversations.
 
 ## 1. Returning Answers & Reporting Progress (`submit_result` / `report_progress`)
 
 1. Complete the requested analysis, coding, testing, or verification task thoroughly.
-2. **Optional intermediate progress (`report_progress`)**: During long-running tasks (e.g. integration test suites, large refactors, full builds), call `report_progress` on MCP server `agy-codex-bridge_bridge` (or `codex_bridge`) to share stage updates with Codex and automatically renew the task timeout lease:
-   - Tool: `report_progress`
-   - Arguments:
-     - `task_id`: exact `<uuid>` from `Task ID: <uuid>` in the incoming prompt
-     - `message`: concise milestone note (e.g. `"Step 2/4: Completed unit tests, starting benchmark"`)
-     - `percent`: optional integer `0..100`
-     - `extend_timeout_seconds`: optional integer `10..86400` if remaining work requires a longer timeout window
-3. **Final callback (`submit_result`)**: Before stopping, call `call_mcp_tool` on MCP server `agy-codex-bridge_bridge` (or `codex_bridge`):
-   - Tool: `submit_result`
-   - Arguments:
-     - `task_id`: exact `<uuid>` from `Task ID: <uuid>` in the incoming prompt
-     - `result`: your complete final response for Codex
-   - Fallback (only if MCP servers have not been refreshed in an already-open pre-install window): pipe the result text into `~/.gemini/config/plugins/agy-codex-bridge/scripts/bridge.mjs submit-result <task_id> --stdin` using `node` or `$env:APPDATA\Antigravity\bin\agy-node.cmd`.
-4. After `submit_result` returns `{ "status": "done" }` (or `{ "status": "cancelled" }` if cancelled upstream), write a brief confirmation in chat summarizing that the reply was delivered to Codex.
+2. **Optional intermediate progress (`report_progress`)**: During long-running tasks (integration test suites, large refactors, full builds), call `report_progress` on MCP server `agy-codex-bridge_bridge` (or `codex_bridge`) to stream stage updates and automatically renew the task timeout lease:
+   - `task_id`: exact `<uuid>` from `Task ID: <uuid>` in the incoming prompt
+   - `message`: concise milestone note (e.g. `"Step 2/4: Completed unit tests, starting benchmark"`)
+   - `percent`: optional integer `0..100`
+   - `extend_timeout_seconds`: optional integer `10..86400`
+3. **Final callback (`submit_result`)**: Before stopping, call `submit_result` on MCP server `agy-codex-bridge_bridge` (or `codex_bridge`):
+   - `task_id`: exact `<uuid>` from `Task ID: <uuid>` in the incoming prompt
+   - `result`: your complete final response (`>64K` chars automatically offload to a lossless SHA-256 verified attachment)
+   - `attachments` (optional): array of `{ title?, content, ext? }` text artifacts
+   - Fallback CLI (only if MCP servers have not been refreshed in an already-open pre-install window): pipe the result text into `~/.gemini/config/plugins/agy-codex-bridge/scripts/bridge.mjs submit-result <task_id> --stdin`.
+4. After `submit_result` returns `{ "status": "done" }` (or `{ "status": "cancelled" }` if cancelled upstream), write a brief confirmation in chat.
 
-## 2. Standalone Upstream Notifications to Codex (`notify_codex` / `get_notification`)
+## 2. Symmetric Peer Delegation from Antigravity to Codex (`ask_codex`)
 
-Antigravity can send standalone messages to an **authorized/bound Codex chat** without needing an existing `task_id`:
+Antigravity can delegate reviews, root-cause analyses, or tasks directly to local `codex exec` via `ask_codex` on `agy-codex-bridge_bridge`:
 
-1. Call `notify_codex` on MCP server `agy-codex-bridge_bridge` (or `codex_bridge`):
-   - `summary` (required): concise summary of findings, completion, or alert
-   - `evidence_paths` (optional `string[]`): file, log, or artifact paths for Codex to inspect
-   - `message` (optional): full detailed body
-   - `title` (optional): short headline title
-   - `conversation_id` (optional): your current `Conversation ID` from `<user_information>` (falls back to global default bound conversation)
-   - `codex_thread_id` (optional): target authorized Codex thread ID (omit to use the Codex chat paired with `conversation_id`)
-   - `related_task_id` (optional): optional historical `task_id` reference (never required)
-   - `wait_seconds` (optional `0..30`): short wait to observe immediate wakeup/delivery state transitions
-2. `notify_codex` returns a queryable `message_id` (and `notification_id`) with honest three-state tracking:
-   - `"saved"` (`已保存`): persisted in the bridge mailbox or queued in Codex's pending input queue (`queued_in_codex`) awaiting the next input boundary / wakeup / MCP poll
-   - `"delivered_to_chat"` (`已送达聊天`): popped into an active Codex chat turn or fetched into Codex's chat context via `get_notifications`
-   - `"processed_by_codex"` (`Codex 已处理`): target Codex turn completed or acknowledged via `ack_notification`
-3. Query status later with `get_notification` (`message_id`, optional `wait_seconds`).
+- Arguments:
+  - `prompt` (required): instructions streamed via UTF-8 stdin (`>32K` prompts auto-offload to attachments for UI/audit while streaming full text to Codex)
+  - `title` (optional): short headline shown in Bridge UI (`Agy → Codex` badge)
+  - `conversation_id` (optional): source `Conversation ID` from `<user_information>` (falls back to bound conversation if available)
+  - `session_mode` (optional, default `"ephemeral"`):
+    - `"ephemeral"`: isolated run (`--ephemeral`), never mutating open Codex Desktop chats
+    - `"fork"`: ephemeral fork (`codex exec fork --ephemeral`) of `codex_session_id` or the conversation's paired `codex_thread_id`
+    - `"new"`: starts a persisted Codex session and returns `codex_session_id`
+    - `"resume"`: resumes an existing `codex_session_id` (`codex exec resume`)
+  - `sandbox` (optional, default `"read-only"`):
+    - `"read-only"`: safe read-only analysis (auto-allowed by `PreToolUse` when MCP auto-allow is enabled)
+    - `"workspace-write"`: allows workspace edits — always defers to Antigravity user approval! (`"danger-full-access"` is strictly forbidden)
+  - `cwd` (optional): existing directory path (defaults to conversation workspace path, else `process.cwd()`)
+  - `codex_session_id` (optional): explicit Codex session UUID/name for `"fork"` or `"resume"`
+  - `model` (optional): model override (`-m <model>`)
+  - `timeout_seconds` (optional): integer `15..1800` (default `300`)
+- Anti-recursion protection automatically disables `codex_bridge` inside spawned `codex exec` (`AGY_BRIDGE_NO_RECURSE=1`) so two agents can never enter infinite ping-pong loops.
 
-## 3. Checking Bridge, Queue & Notification Status (`get_status`)
+## 3. Reading Offloaded Large Attachments (`read_attachment`)
 
-Call `get_status` on `agy-codex-bridge_bridge` (or `codex_bridge`) to inspect:
-- `bound`, `conversation_id`, `conversation_title`, `conversation_workspace`, and `codex_thread_id`
-- `authorized_conversations` (with `title`, `display_title`, `workspace_name`, `codex_thread_id`, `codex_delivery_mode`, `is_default`, and ready-to-paste `pairing_prompt`)
-- `sidecar_healthy` and `sidecar_seen_seconds_ago`
-- `queue_counts`, `notification_counts`, `active_task`, `queued_tasks`, `recent_tasks`, and `recent_notifications`
+Whenever a task prompt (`>32K`), task result (`>64K`), notification message (`>64K`), or `ask_codex` output (`>64K`) is offloaded to `<pluginDataDir>/attachments/`, call `read_attachment` (available on both `codex_bridge` and `agy-codex-bridge_bridge`):
 
-## 4. Binding or Pairing a Conversation & Codex Chat
+- `attachment_id` (required): managed `att_...` ID from the inline envelope or `attachments` array
+- `start_line` (optional, default `1`): 1-based starting line
+- `max_lines` (optional, default `200`, max `2000`): number of lines to read per slice
+- `verify_sha256` (optional, default `true`): verifies recorded SHA-256 digest before returning content
 
-- **Right-hand Aux Pane (`+ -> Codex Bridge` in any conversation)**:
-  - Click the primary **复制指令发给 Codex** button to authorize the current chat in the session whitelist (without changing the global default `★`) and copy a ready-to-paste 1-to-1 Codex instruction; when pasted into Codex, Codex can also call `bind_codex_chat` with its `CODEX_THREAD_ID` to enable standalone `notify_codex` push & wakeup.
-  - Click **配对 Codex ID** to directly bind or update a target Codex session UUID (or leave empty for save/poll-only mode), **移除本会话授权** to revoke access, or **设为默认绑定会话** (at the end) if you want a global fallback when `conversation_id` is omitted.
-- **Left-hand Sidebar (`Codex Bridge` under Plugins)**: View the global queue, task history, and three-state `notify_codex` notifications; copy 1-to-1 Codex instructions; or switch to the **设置** tab to run the 6-point **环境自检 (Doctor)**, configure default timeouts, Stop Hook / MCP auto-allow toggles, and GitHub Release updates.
-- **CLI Direct Bind / Authorize / Notify / Doctor**: Run `~/.gemini/config/plugins/agy-codex-bridge/scripts/bridge.mjs doctor [--json]`, `bind <conversation_uuid> [--codex-thread <thread_id>]`, `bind-codex <thread_id> [--conversation <conversation_uuid>]`, or `notify-codex --summary "..." --evidence <path> [--related-task <task_id>]`. (Note: after installing the plugin for the first time, remind the user to start a new chat in Codex so `codex_bridge` MCP tools load from `config.toml`.)
+## 4. Standalone Upstream Notifications (`notify_codex` / `get_notification`)
+
+Send standalone messages to an **authorized/bound Codex or Claude Code chat** without needing an active `task_id`:
+
+1. Call `notify_codex` with `summary` (required), optional `message`, `title`, `evidence_paths`, `attachments`, `conversation_id`, `codex_thread_id`, `related_task_id`, `wait_seconds`.
+2. Tracks honest three-state delivery:
+   - `"saved"` (`已保存` / `Saved`)
+   - `"delivered_to_chat"` (`已送达聊天` / `Delivered to Chat`)
+   - `"processed_by_codex"` (`Codex 已处理` / `Processed by Codex`)
+
+## 5. Bilingual Web UI, Connectivity Ping, & Claude Code Pairing
+
+- **Bilingual Web UI (`auto` / `zh-CN` / `en`)**: Both the Global Sidebar Console (`/sidebar`) and Conversation Aux Pane (`/`) support instant switching between `跟随系统 (Auto)`, `简体中文`, and `English`, including localized pairing prompts.
+- **One-Click Connectivity Ping**: Click **一键连通测试 (Ping)** / **Connectivity Ping** (or run `scripts/bridge.mjs ping --json`) for a `< 3s` read-only 4-hop check (`sidecar_db`, `agentapi`, `codex`, and `claude_code` — skipped cleanly on Codex-only hosts).
+- **Codex & Claude Code Pairing**: Use **复制指令发给 Codex** / **Copy Prompt for Codex** for OpenAI Codex, or **复制 Claude Code 指令** / **Copy for Claude Code** for Claude Code (`~/.claude.json` `mcpServers.codex_bridge`).

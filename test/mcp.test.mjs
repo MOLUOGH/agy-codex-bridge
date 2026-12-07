@@ -43,7 +43,8 @@ test('mcp: role isolation, schema argument validation, report_progress, timeout_
     'ack_notification',
     'get_notification',
     'get_status',
-    'cancel_task'
+    'cancel_task',
+    'read_attachment'
   ]);
 
   const agyTools = (await agyMcp.handleMessage({ jsonrpc: '2.0', id: 3, method: 'tools/list' }))
@@ -52,9 +53,34 @@ test('mcp: role isolation, schema argument validation, report_progress, timeout_
     'submit_result',
     'report_progress',
     'notify_codex',
+    'ask_codex',
+    'read_attachment',
     'get_notification',
     'get_status'
   ]);
+
+  const forbiddenAskOnCodex = await codexMcp.handleMessage({
+    jsonrpc: '2.0',
+    id: 39,
+    method: 'tools/call',
+    params: { name: 'ask_codex', arguments: { prompt: 'nope' } }
+  });
+  assert.equal(forbiddenAskOnCodex.result.isError, true);
+  assert.match(forbiddenAskOnCodex.result.content[0].text, /unavailable in role/);
+
+  const noRecurseCodexMcp = createBridgeMcpDispatcher({
+    dbPath,
+    role: 'codex',
+    storeOptions: { env: { AGY_BRIDGE_NO_RECURSE: '1' } }
+  });
+  const recurseBlocked = await noRecurseCodexMcp.handleMessage({
+    jsonrpc: '2.0',
+    id: 40,
+    method: 'tools/call',
+    params: { name: 'send_task', arguments: { prompt: 'ping-pong loop' } }
+  });
+  assert.equal(recurseBlocked.result.isError, true);
+  assert.match(recurseBlocked.result.content[0].text, /Recursive send_task inside ask_codex is blocked/);
 
   // Role isolation: codex cannot call submit_result, report_progress, or notify_codex; antigravity cannot call send_task, bind_codex_chat, or ack_notification
   const forbidden1 = await codexMcp.handleMessage({

@@ -19,7 +19,12 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { formatDoctorReportText, parseCodexMcpSectionDetails, runBridgeDoctor } from '../lib/doctor.mjs';
+import {
+  formatDoctorReportText,
+  parseCodexMcpSectionDetails,
+  runBridgeDoctor,
+  runConnectivityPing
+} from '../lib/doctor.mjs';
 import { installBridgePlugin, refreshAntigravityMcpServer, uninstallBridgePlugin } from '../lib/installer.mjs';
 import {
   clearWindowsAntigravityDiscoveryCache,
@@ -973,4 +978,95 @@ test('doctor hardening (M10, H1, L2): strictly read-only on disk/SQLite, win32 e
   });
   assert.equal(existsSync(installed.dbPath), false, 'runBridgeDoctor must not recreate bridge.sqlite3 after uninstall --purge');
   assert.equal(existsSync(dirname(installed.dbPath)), false, 'runBridgeDoctor must not recreate plugin_data directory after uninstall --purge');
+}));
+
+test('doctor Connectivity Ping (runConnectivityPing & bridge.mjs ping): <3s read-only 4-hop check skips uninstalled Claude Code cleanly and verifies paired Codex thread', () => withTempDir(async dir => {
+  const home = join(dir, 'home');
+  const codexHome = join(home, '.codex');
+  const binDir = join(dir, 'bin');
+  mkdirSync(codexHome, { recursive: true });
+  mkdirSync(binDir, { recursive: true });
+
+  // Create fast mock agentapi and codex CLI binaries
+  const mockAgentApi = process.platform === 'win32'
+    ? join(binDir, 'agentapi.exe')
+    : join(binDir, 'agentapi');
+  if (process.platform === 'win32') {
+    copyFileSync(process.execPath, mockAgentApi);
+  } else {
+    writeFileSync(mockAgentApi, '#!/bin/sh\nexit 0\n', 'utf8');
+    chmodSync(mockAgentApi, 0o755);
+  }
+
+  const mockCodexCli = join(binDir, 'mock-codex.mjs');
+  writeFileSync(mockCodexCli, 'console.log("codex-cli 0.174.0");\n', 'utf8');
+
+  const inst = await installBridgePlugin({
+    sourceDir: SOURCE_DIR,
+    home,
+    codexHome,
+    skipClaude: true,
+    env: { PATH: '', Path: '' }
+  });
+  recordSidecarHeartbeat(inst.dbPath);
+
+  const convId = '10000000-0000-4000-8000-000000000044';
+  const pairedThread = '0195f2c0-4444-7000-8000-000000000044';
+  bindConversationDirect(inst.dbPath, convId, {
+    codex_thread_id: pairedThread,
+    codex_delivery_mode: 'auto'
+  });
+
+  // Seed Codex state_5.sqlite with pairedThread
+  const { DatabaseSync } = process.getBuiltinModule?.('node:sqlite')
+    || createRequire(import.meta.url)('node:sqlite');
+  const cDb = new DatabaseSync(join(codexHome, 'state_5.sqlite'));
+  cDb.exec('CREATE TABLE threads (id TEXT PRIMARY KEY, title TEXT, name TEXT, cwd TEXT, archived INTEGER DEFAULT 0, updated_at INTEGER);');
+  cDb.prepare('INSERT INTO threads VALUES (?, ?, NULL, ?, 0, ?)').run(pairedThread, 'Ping Thread', dir, 1800000000);
+  cDb.close();
+
+  // 1. Codex-only host (Claude Code NOT installed): claude_code returns 'not_installed' (skipped: true) so overall is 'pass'!
+  const t0 = performance.now();
+  const pingCodexOnly = runConnectivityPing({
+    home,
+    codexHome,
+    codexSqliteHome: codexHome,
+    dbPath: inst.dbPath,
+    agentapi: mockAgentApi,
+    codexCli: mockCodexCli,
+    claudeCli: null,
+    conversation_id: convId,
+    env: { PATH: '', Path: '' }
+  });
+  const elapsedMs = performance.now() - t0;
+  assert.ok(elapsedMs < 3000, `Expected ping < 3000ms, got ${elapsedMs}ms`);
+  assert.equal(pingCodexOnly.ok, true);
+  assert.equal(pingCodexOnly.overall, 'pass', JSON.stringify(pingCodexOnly.hops));
+  assert.deepEqual(pingCodexOnly.hops.map(h => h.id), ['sidecar_db', 'agentapi', 'codex', 'claude_code']);
+  assert.equal(pingCodexOnly.hops[2].paired_thread_found, true);
+  assert.equal(pingCodexOnly.hops[3].status, 'not_installed');
+  assert.equal(pingCodexOnly.hops[3].skipped, true);
+
+  // 2. CLI `bridge.mjs ping --json` exits 0 and remains strictly read-only when DB does not exist
+  const missingDb = join(dir, 'nonexistent-dir', 'bridge.sqlite3');
+  const cliPing = spawnSync(
+    process.execPath,
+    [
+      join(SOURCE_DIR, 'scripts', 'bridge.mjs'),
+      'ping',
+      '--home', home,
+      '--codex-home', codexHome,
+      '--db', missingDb,
+      '--agentapi', mockAgentApi,
+      '--codex-cli', mockCodexCli,
+      '--claude-cli', 'none',
+      '--json'
+    ],
+    {
+      env: { ...process.env, ELECTRON_RUN_AS_NODE: '1', PATH: '', Path: '' },
+      encoding: 'utf8'
+    }
+  );
+  assert.equal(cliPing.status, 0, cliPing.stderr);
+  assert.equal(existsSync(missingDb), false, 'Connectivity ping must never create missing DB files');
 }));

@@ -257,18 +257,18 @@ test('updater: release bundle pack/unpack, build-release CLI, and tamper/path-tr
 
   const bundle = collectReleaseBundle(SOURCE_DIR);
   assert.equal(bundle.id, 'agy-codex-bridge');
-  assert.equal(bundle.version, '0.4.0');
+  assert.equal(bundle.version, '0.5.0-beta.1');
   assert.equal(bundle.files.some(f => f.path.startsWith('docs/images/')), false);
 
   const { bytes: gz } = encodeReleaseBundle(bundle);
-  const decoded = decodeReleaseBundle(gz, '0.4.0');
+  const decoded = decodeReleaseBundle(gz, '0.5.0-beta.1');
   assert.equal(decoded.files.length, bundle.files.length);
 
   // Tampered file content -> SHA-256 mismatch rejected
   const tampered = structuredClone(bundle);
   tampered.files[0].data = Buffer.from('tampered payload', 'utf8').toString('base64');
   const tamperedGz = gzipSync(Buffer.from(JSON.stringify(tampered), 'utf8'));
-  assert.throws(() => decodeReleaseBundle(tamperedGz, '0.4.0'), /SHA-256 校验失败|checksum mismatch/i);
+  assert.throws(() => decodeReleaseBundle(tamperedGz, '0.5.0-beta.1'), /SHA-256 校验失败|checksum mismatch/i);
 
   // Unsafe path traversal -> rejected
   const traversal = structuredClone(bundle);
@@ -278,7 +278,7 @@ test('updater: release bundle pack/unpack, build-release CLI, and tamper/path-tr
     data: Buffer.from('x').toString('base64')
   });
   const traversalGz = gzipSync(Buffer.from(JSON.stringify(traversal), 'utf8'));
-  assert.throws(() => decodeReleaseBundle(traversalGz, '0.4.0'), /文件路径或编码无效|Unsafe bundle path/i);
+  assert.throws(() => decodeReleaseBundle(traversalGz, '0.5.0-beta.1'), /文件路径或编码无效|Unsafe bundle path/i);
 
   // CLI build-release.mjs produces deterministic .bundle.gz + .sha256
   const distDir = join(dir, 'dist');
@@ -480,8 +480,8 @@ test('updater & settings e2e: runtime settings, idle guard, SHA-256 verification
     () => mgr.installUpdate({ expectedVersion: '0.4.1', requireIdle: true }),
     err => err?.code === 'CHECKSUM_MISMATCH'
   );
-  const still040 = JSON.parse(readFileSync(join(initialInstall.installDir, 'package.json'), 'utf8'));
-  assert.equal(still040.version, '0.4.0');
+  const stillInitial = JSON.parse(readFileSync(join(initialInstall.installDir, 'package.json'), 'utf8'));
+  assert.equal(stillInitial.version, '0.5.0-beta.1');
 
   // Valid SHA-256 download -> installs v0.4.1, preserves DB, and schedules Sidecar hot-reload!
   serveCorruptBytes = false;

@@ -9,6 +9,7 @@ import { clearConversationTitleCache } from '../lib/conversation-titles.mjs';
 import { renderBridgeSidebarHtml, startBridgeWebUi } from '../lib/sidecar-ui.mjs';
 import {
   ackNotification,
+  askCodex,
   bindCodexChat,
   bindConversationDirect,
   claimNextQueuedTask,
@@ -36,7 +37,7 @@ function withTempDir(fn) {
     .then(() => fn(dir))
     .finally(() => {
       clearConversationTitleCache();
-      rmSync(dir, { recursive: true, force: true });
+      rmSync(dir, { recursive: true, force: true, maxRetries: 6, retryDelay: 50 });
     });
 }
 
@@ -261,6 +262,7 @@ function buildMiniDomHarness({
   hostWorkspaceUris,
   viewportWidth = 420,
   viewportHeight = 680,
+  navigatorLanguage = 'zh-CN',
   onToggleConversation,
   onClipboardWrite
 }) {
@@ -379,9 +381,24 @@ function buildMiniDomHarness({
   registerId('sidebar-nav-tabs', 'div', initialSurface !== 'sidebar');
   registerId('nav-tab-console', 'button');
   registerId('nav-tab-settings', 'button');
+  registerId('nav-tab-settings-label', 'span');
   registerId('settings-update-dot', 'span', true);
   registerId('heartbeat-text', 'span');
+  registerId('header-ping-btn', 'button');
+  const headerLangSel = registerId('header-lang-select', 'select');
+  for (const v of ['auto', 'zh-CN', 'en']) {
+    const opt = new FakeElement('option');
+    opt.value = v;
+    headerLangSel.appendChild(opt);
+  }
+  headerLangSel.value = 'auto';
   registerId('header-refresh-btn', 'button', initialSurface !== 'sidebar');
+  registerId('ping-result-panel', 'div', true);
+  registerId('ping-panel-title', 'span');
+  registerId('ping-overall-pill', 'span');
+  registerId('ping-total-latency', 'span');
+  registerId('close-ping-btn', 'button');
+  registerId('ping-hop-list', 'div');
   registerId('aux-conv-box', 'div', initialSurface === 'sidebar');
   registerId('bound-conv-title', 'span');
   registerId('bound-conv-label', 'span', true);
@@ -405,6 +422,8 @@ function buildMiniDomHarness({
   registerId('top-actions', 'div', initialSurface === 'sidebar');
   const copyBtn = registerId('copy-pairing-btn', 'button', true);
   copyBtn.className = 'ptmod-codex-bridge-btn';
+  const copyClaudeBtn = registerId('copy-claude-pairing-btn', 'button', true);
+  copyClaudeBtn.className = 'ptmod-codex-bridge-btn accent';
   registerId('unbind-group', 'span', true);
   registerId('unbind-btn', 'button', true);
   const unbindHelp = registerId('unbind-help-btn', 'button');
@@ -415,13 +434,28 @@ function buildMiniDomHarness({
   const defHelp = registerId('default-help-btn', 'button');
   defHelp.className = 'ptmod-codex-bridge-help-btn';
   registerId('pairing-panel', 'div', true);
+  registerId('pairing-panel-hint', 'span');
   registerId('pairing-box', 'div');
   registerId('pairing-first-run-tip', 'p');
   registerId('copy-pairing-again-btn', 'button');
   registerId('close-pairing-btn', 'button');
   registerId('feedback-toast', 'div', true);
   registerId('onboarding-guide-card', 'section', true);
+  registerId('onboard-heading', 'h2');
+  registerId('onboard-pill', 'span');
+  registerId('onboard-submeta', 'span');
+  registerId('onboard-svg', 'svg');
+  registerId('onboard-svg-step1', 'text');
+  registerId('onboard-svg-step2', 'text');
+  registerId('onboard-svg-step3', 'text');
+  registerId('onboard-s1-title', 'span');
+  registerId('onboard-s1-desc', 'p');
+  registerId('onboard-s2-title', 'span');
+  registerId('onboard-s2-desc', 'p');
+  registerId('onboard-s3-title', 'span');
+  registerId('onboard-s3-desc', 'p');
   registerId('sidebar-sessions-section', 'section', initialSurface !== 'sidebar');
+  registerId('sidebar-sessions-title', 'h2');
   const sessionsHelp = registerId('sessions-help-btn', 'button');
   sessionsHelp.className = 'ptmod-codex-bridge-help-btn';
   registerId('authorized-count-text', 'span');
@@ -437,6 +471,10 @@ function buildMiniDomHarness({
   registerId('count-active', 'span');
   registerId('count-done', 'span');
   registerId('count-cancelled', 'span');
+  registerId('stat-label-queued', 'span');
+  registerId('stat-label-active', 'span');
+  registerId('stat-label-done', 'span');
+  registerId('stat-label-cancelled', 'span');
   registerId('task-list', 'div');
   registerId('notification-section', 'section', initialSurface !== 'sidebar');
   registerId('notification-section-title', 'h2');
@@ -444,8 +482,33 @@ function buildMiniDomHarness({
   registerId('notif-count-saved', 'span');
   registerId('notif-count-delivered', 'span');
   registerId('notif-count-processed', 'span');
+  registerId('notif-label-saved', 'span');
+  registerId('notif-label-delivered', 'span');
+  registerId('notif-label-processed', 'span');
   registerId('notification-list', 'div');
+  registerId('ask-section', 'section', initialSurface !== 'sidebar');
+  registerId('ask-section-title', 'h2');
+  registerId('clear-asks-btn', 'button', true);
+  registerId('ask-count-running', 'span');
+  registerId('ask-count-done', 'span');
+  registerId('ask-count-failed', 'span');
+  registerId('ask-label-running', 'span');
+  registerId('ask-label-done', 'span');
+  registerId('ask-label-failed', 'span');
+  registerId('ask-list', 'div');
   registerId('settings-view', 'div', true);
+  registerId('settings-card-title', 'h2');
+  registerId('setting-lang-title', 'span');
+  registerId('setting-lang-desc', 'span');
+  const settingLangSel = registerId('setting-language-select', 'select');
+  for (const v of ['auto', 'zh-CN', 'en']) {
+    const opt = new FakeElement('option');
+    opt.value = v;
+    settingLangSel.appendChild(opt);
+  }
+  settingLangSel.value = 'auto';
+  registerId('setting-timeout-title', 'span');
+  registerId('setting-timeout-desc', 'span');
   const timeoutSel = registerId('setting-timeout-select', 'select');
   for (const v of ['900', '1800', '3600', '7200', '21600', 'custom']) {
     const opt = new FakeElement('option');
@@ -574,6 +637,7 @@ function buildMiniDomHarness({
     window: windowObj,
     document: documentObj,
     navigator: {
+      ...(navigatorLanguage !== null ? { language: navigatorLanguage } : {}),
       clipboard: {
         writeText: async text => {
           onClipboardWrite?.(text);
@@ -1528,6 +1592,261 @@ test('sidecar-ui onboarding & doctor: 0-session 3-step SVG guide in Sidebar/Aux,
     });
     await secondAux.flush();
     assert.equal(secondAux.elementsById.get('onboarding-guide-card').hidden, true);
+  } finally {
+    await ui.close();
+  }
+}));
+
+test('sidecar-ui v0.5.0: bilingual auto/zh-CN/en switching, POST /api/ping 4-hop e2e, Attachment Cards, ask_codex cards, and Claude Code pairing', () => withTempDir(async dir => {
+  const home = join(dir, 'home');
+  const codexHome = join(home, '.codex');
+  const dbPath = join(dir, 'plugin_data', 'bridge.sqlite3');
+  mkdirSync(join(home, '.gemini', 'config'), { recursive: true });
+  mkdirSync(codexHome, { recursive: true });
+  initializeStore(dbPath);
+  recordSidecarHeartbeat(dbPath);
+
+  bindConversationDirect(dbPath, CONV_DEFAULT);
+  bindCodexChat(dbPath, { conversation_id: CONV_DEFAULT, delivery_mode: 'poll_only' });
+
+  // 1. Seed a >32KB prompt + >64KB result task (auto-offloaded attachments), a Claude Code task, a saved notification, and an ask_codex record
+  const bigPrompt = 'PromptHeaderLine\n' + 'P'.repeat(34_000) + '\nPromptTailLine';
+  const bigResult = 'ResultHeaderLine\n' + 'R'.repeat(68_000) + '\nResultTailLine';
+  const codexBigTask = await sendTask(dbPath, {
+    prompt: bigPrompt,
+    title: 'BIG-PAYLOAD-TASK',
+    conversation_id: CONV_DEFAULT
+  });
+  submitResult(dbPath, { task_id: codexBigTask.task_id, result: bigResult });
+
+  const claudeTask = await sendTask(dbPath, {
+    prompt: 'Review architecture from Claude Code',
+    title: 'CLAUDE-TASK',
+    client: 'claude-code',
+    conversation_id: CONV_DEFAULT
+  });
+  submitResult(dbPath, { task_id: claudeTask.task_id, result: 'Claude task done' });
+
+  await notifyCodex(dbPath, {
+    conversation_id: CONV_DEFAULT,
+    title: 'NOTIF-BILINGUAL',
+    summary: 'Saved notification for bilingual check'
+  }, { codexCli: null });
+
+  const askDone = await askCodex(dbPath, {
+    prompt: 'Inspect concurrency lock safety',
+    title: 'ASK-PEER-1',
+    conversation_id: CONV_DEFAULT,
+    session_mode: 'ephemeral',
+    sandbox: 'read-only',
+    cwd: dir
+  }, {
+    execCodexFn: async () => ({
+      ok: true,
+      status: 'done',
+      response: 'Mutex invariants verified.',
+      codexSessionId: null,
+      durationMs: 142
+    })
+  });
+
+  let pingCalls = [];
+  const mockPingFn = opts => {
+    pingCalls.push(opts);
+    return {
+      ok: true,
+      overall: 'pass',
+      conversation_id: opts.conversation_id || null,
+      total_latency_ms: 18.4,
+      checked_at: 1800000000,
+      summary: { pass: 3, warn: 0, fail: 0, skipped: 1, total: 4 },
+      hops: [
+        {
+          id: 'sidecar_db',
+          title: 'Sidecar <-> SQLite 状态库',
+          title_en: 'Sidecar <-> SQLite WAL',
+          status: 'pass',
+          skipped: false,
+          latency_ms: 1.2,
+          summary: 'WAL 读写往返正常',
+          summary_en: 'WAL round-trip OK',
+          detail: dbPath,
+          detail_en: dbPath
+        },
+        {
+          id: 'agentapi',
+          title: 'Antigravity 投递通道 (agentapi)',
+          title_en: 'Antigravity Delivery (agentapi)',
+          status: 'pass',
+          skipped: false,
+          latency_ms: 2.1,
+          summary: '投递可执行文件已就绪',
+          summary_en: 'Delivery binary verified & executable',
+          detail: 'language_server',
+          detail_en: 'language_server'
+        },
+        {
+          id: 'codex',
+          title: 'OpenAI Codex 连通性',
+          title_en: 'OpenAI Codex Connectivity',
+          status: 'pass',
+          skipped: false,
+          latency_ms: 14.5,
+          summary: 'MCP 配置与 CLI 正常 (codex-cli 0.174.0)',
+          summary_en: 'MCP config & CLI ready (codex-cli 0.174.0)',
+          detail: 'codex',
+          detail_en: 'codex'
+        },
+        {
+          id: 'claude_code',
+          title: 'Claude Code 兼容层',
+          title_en: 'Claude Code Compatibility',
+          status: 'not_installed',
+          skipped: true,
+          installed: false,
+          latency_ms: 0.6,
+          summary: '未安装 Claude Code（已跳过）',
+          summary_en: 'Claude Code not installed (skipped)',
+          detail: '可选客户端',
+          detail_en: 'Optional peer client; skipped cleanly on Codex-only hosts.'
+        }
+      ]
+    };
+  };
+
+  const ui = await startBridgeWebUi({
+    dbPath,
+    home,
+    codexHome,
+    port: 0,
+    token: UI_TOKEN,
+    version: '0.5.0-beta.1',
+    pingFn: mockPingFn,
+    env: { AGY_CODEX_BRIDGE_TEST_EPHEMERAL_PORT: '1' }
+  });
+
+  try {
+    const base = `http://127.0.0.1:${ui.port}`;
+    const authHeaders = { 'X-Sidecar-Token': UI_TOKEN, 'Content-Type': 'application/json' };
+    const auxHtml = await (await fetch(`${base}/`)).text();
+    const sidebarHtml = await (await fetch(`${base}/sidebar`)).text();
+    assert.equal(auxHtml.includes('innerHTML'), false);
+    assert.equal(sidebarHtml.includes('innerHTML'), false);
+
+    // 2. Verify GET /api/state alias exposes settings.ui_language, ask_counts, recent_asks, attachments, and client_kind
+    const stateJson = await (await fetch(`${base}/api/state`, { headers: authHeaders })).json();
+    assert.equal(stateJson.settings.ui_language, 'auto');
+    assert.equal(stateJson.ask_counts.done, 1);
+    assert.equal(stateJson.recent_asks[0].ask_id, askDone.ask_id);
+
+    // 3. Verify GET /api/attachment rejects path traversal and serves verified content
+    const badTraversal = await fetch(`${base}/api/attachment?id=../../package.json`, { headers: authHeaders });
+    assert.equal(badTraversal.status, 400);
+    const missingAtt = await fetch(`${base}/api/attachment?id=att_000000000000000000000000`, { headers: authHeaders });
+    assert.equal(missingAtt.status, 404);
+
+    // 4. Open Sidebar with navigator.language = 'en-US' under default ui_language = 'auto' -> resolves to English!
+    const clipboardItems = [];
+    const enSidebar = buildMiniDomHarness({
+      html: sidebarHtml,
+      base,
+      token: UI_TOKEN,
+      hostConversationId: '',
+      navigatorLanguage: 'en-US',
+      onClipboardWrite: t => clipboardItems.push(t)
+    });
+    await enSidebar.flush();
+
+    assert.equal(enSidebar.elementsById.get('surface-pill').textContent, 'Global Console');
+    assert.equal(enSidebar.elementsById.get('nav-tab-console').textContent, 'Console');
+    assert.equal(enSidebar.elementsById.get('header-ping-btn').textContent, 'Connectivity Ping');
+    assert.equal(enSidebar.elementsById.get('notif-label-saved').textContent, 'Saved');
+    assert.equal(enSidebar.elementsById.get('notif-label-delivered').textContent, 'Delivered to Chat');
+    assert.equal(enSidebar.elementsById.get('notif-label-processed').textContent, 'Processed by Codex');
+    assert.equal(enSidebar.elementsById.get('notification-list').children[0].children[0].children[0].children[0].textContent, 'Saved');
+
+    // Verify ask_codex card renders with Agy → Codex badge in Sidebar
+    const askCards = enSidebar.elementsById.get('ask-list').children;
+    assert.equal(askCards.length, 1);
+    assert.equal(askCards[0].children[0].children[0].children[1].textContent, 'Agy → Codex');
+
+    // Verify Claude Code vs Codex client_kind badges on task cards
+    const renderedTaskCards = enSidebar.elementsById.get('task-list').children;
+    const claudeCard = renderedTaskCards.find(c => c.dataset.taskId === claudeTask.task_id);
+    assert.ok(claudeCard.children[0].children[0].children.some(el => el.textContent === 'Claude Code → Agy'));
+    const bigCard = renderedTaskCards.find(c => c.dataset.taskId === codexBigTask.task_id);
+    assert.ok(bigCard.children[0].children[0].children.some(el => el.textContent === 'Codex → Agy'));
+
+    // 5. Expand big-payload task -> renders interactive Attachment Cards -> click Load Full Content & SHA-256 copy!
+    await bigCard.click();
+    await enSidebar.flush();
+    const expandedBig = enSidebar.elementsById.get('task-list').children.find(c => c.dataset.taskId === codexBigTask.task_id);
+    const detailBox = expandedBig.children.find(c => c.dataset.testid === 'task-detail-box');
+    const attBlock = detailBox.children.find(c => c.dataset.testid === 'attachment-list-block');
+    assert.ok(attBlock, 'Expected attachment-list-block inside expanded task-detail-box');
+    const attCards = attBlock.children[1].children;
+    assert.equal(attCards.length, 2); // offloaded >32KB prompt + offloaded >64KB result
+
+    const promptAttCard = attCards[0];
+    const expandAttBtn = promptAttCard.children[0].children[1].children[0];
+    assert.equal(expandAttBtn.textContent, 'Load Full Content');
+    await expandAttBtn.click();
+    await enSidebar.flush();
+
+    const refreshedBig = enSidebar.elementsById.get('task-list').children.find(c => c.dataset.taskId === codexBigTask.task_id);
+    const refreshedAttCard = refreshedBig.children.find(c => c.dataset.testid === 'task-detail-box')
+      .children.find(c => c.dataset.testid === 'attachment-list-block').children[1].children[0];
+    const attPre = refreshedAttCard.children.find(c => c.dataset.testid === 'attachment-content-pre');
+    assert.ok(attPre, 'Expected full attachment content <pre> after clicking Load Full Content');
+    assert.equal(attPre.textContent, bigPrompt);
+
+    // 6. Click One-Click Connectivity Ping in Sidebar -> calls POST /api/ping and renders 4 hops (claude_code = Skipped, overall = PASS)!
+    await enSidebar.elementsById.get('header-ping-btn').click();
+    await enSidebar.flush();
+    assert.equal(pingCalls.length, 1);
+    assert.equal(enSidebar.elementsById.get('ping-result-panel').hidden, false);
+    assert.equal(enSidebar.elementsById.get('ping-overall-pill').textContent, 'PASS');
+    const hopRows = enSidebar.elementsById.get('ping-hop-list').children;
+    assert.equal(hopRows.length, 4);
+    assert.equal(hopRows[3].getAttribute('data-hop-id'), 'claude_code');
+    assert.equal(hopRows[3].getAttribute('data-hop-status'), 'not_installed');
+    assert.equal(hopRows[3].children[1].children[1].textContent, 'Skipped');
+
+    // 7. Aux Pane in English: copy Claude Code pairing prompt -> English prompt without CODEX_THREAD_ID boilerplate!
+    const enAux = buildMiniDomHarness({
+      html: auxHtml,
+      base,
+      token: UI_TOKEN,
+      hostConversationId: CONV_UNBOUND,
+      navigatorLanguage: 'en-US',
+      onClipboardWrite: t => clipboardItems.push(t)
+    });
+    await enAux.flush();
+    assert.equal(enAux.elementsById.get('copy-pairing-btn').textContent, 'Copy Prompt for Codex');
+    assert.equal(enAux.elementsById.get('copy-claude-pairing-btn').textContent, 'Copy for Claude Code');
+
+    await enAux.elementsById.get('copy-claude-pairing-btn').click();
+    await enAux.flush();
+    const copiedClaudeEn = clipboardItems[clipboardItems.length - 1];
+    assert.match(copiedClaudeEn, /Connect to the following Antigravity session 1-to-1.*Claude Code/);
+    assert.equal(copiedClaudeEn.includes('CODEX_THREAD_ID'), false);
+
+    // 8. Switch ui_language to 'zh-CN' via Settings language selector -> persists in SQLite and switches UI & copied prompts to Chinese!
+    await enSidebar.elementsById.get('nav-tab-settings').click();
+    await enSidebar.flush();
+    await enSidebar.elementsById.get('setting-language-select').change('zh-CN');
+    await enSidebar.flush();
+    assert.equal(getBridgeSettings(dbPath).ui_language, 'zh-CN');
+    assert.equal(enSidebar.elementsById.get('surface-pill').textContent, '全局控制台');
+    assert.equal(enSidebar.elementsById.get('header-ping-btn').textContent, '一键连通测试 (Ping)');
+    assert.equal(enSidebar.elementsById.get('ping-overall-pill').textContent, '全部连通 (PASS)');
+    assert.equal(enSidebar.elementsById.get('ping-hop-list').children[3].children[1].children[1].textContent, '未安装(已跳过)');
+
+    // Refresh Aux Pane -> picks up persisted ui_language = 'zh-CN' even though navigatorLanguage is 'en-US'!
+    await enAux.elementsById.get('refresh-btn').click();
+    await enAux.flush();
+    assert.equal(enAux.elementsById.get('copy-pairing-btn').textContent, '复制指令发给 Codex');
+    assert.equal(enAux.elementsById.get('copy-claude-pairing-btn').textContent, '复制 Claude Code 指令');
   } finally {
     await ui.close();
   }

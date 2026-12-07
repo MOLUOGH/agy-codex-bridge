@@ -14,6 +14,10 @@ async function main() {
     options: {
       home: { type: 'string' },
       'codex-home': { type: 'string' },
+      'claude-config': { type: 'string' },
+      claude: { type: 'boolean' },
+      'with-claude': { type: 'boolean' },
+      'skip-claude': { type: 'boolean', default: false },
       db: { type: 'string' },
       'migrate-db': { type: 'string' },
       'skip-codex': { type: 'boolean', default: false },
@@ -25,6 +29,12 @@ async function main() {
     strict: false
   });
 
+  const forceClaude = Boolean(values.claude || values['with-claude']);
+  const skipClaude = Boolean(values['skip-claude']);
+  if (forceClaude && skipClaude) {
+    throw new Error('Cannot combine --claude / --with-claude with --skip-claude');
+  }
+
   const autoAllowMcp = values['no-auto-allow-mcp']
     ? false
     : (values['auto-allow-mcp'] !== undefined ? Boolean(values['auto-allow-mcp']) : undefined);
@@ -34,6 +44,9 @@ async function main() {
     sourceDir,
     ...(typeof values.home === 'string' ? { home: values.home } : {}),
     ...(typeof values['codex-home'] === 'string' ? { codexHome: values['codex-home'] } : {}),
+    ...(typeof values['claude-config'] === 'string' ? { claudeConfigPath: values['claude-config'] } : {}),
+    claude: forceClaude ? true : 'auto',
+    skipClaude,
     ...(typeof values.db === 'string' ? { dbPath: values.db } : {}),
     ...(typeof values['migrate-db'] === 'string' ? { migrateDbPath: values['migrate-db'] } : {}),
     skipCodex: Boolean(values['skip-codex']),
@@ -60,6 +73,9 @@ async function main() {
   }
   if (!result.codex.skipped) {
     process.stdout.write(`- Codex MCP 配置已同步: ${result.codex.configPath}\n`);
+  }
+  if (result.claude?.updated) {
+    process.stdout.write(`- Claude Code MCP 配置已同步: ${result.claude.configPath}\n`);
   }
   for (const mig of result.migrations) {
     if (mig.migrated) {

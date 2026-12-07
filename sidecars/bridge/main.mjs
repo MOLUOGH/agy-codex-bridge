@@ -15,7 +15,7 @@ function readVersion() {
     const pkg = JSON.parse(readFileSync(join(PLUGIN_ROOT, 'package.json'), 'utf8'));
     if (typeof pkg?.version === 'string' && pkg.version.trim()) return pkg.version.trim();
   } catch {}
-  return process.env.AGY_CODEX_BRIDGE_VERSION || '0.4.0';
+  return process.env.AGY_CODEX_BRIDGE_VERSION || '0.5.0-beta.1';
 }
 
 function samePath(a, b) {
@@ -92,7 +92,8 @@ if (isDirectRun) {
       home: paths.home,
       env: process.env,
       codexHome: paths.codexHome,
-      codexSqliteHome: paths.codexSqliteHome
+      codexSqliteHome: paths.codexSqliteHome,
+      claudeConfigPath: paths.claudeConfigPath
     };
 
     const worker = startBridgeWorker({
@@ -157,6 +158,7 @@ if (isDirectRun) {
       version,
       home: paths.home,
       codexHome: paths.codexHome,
+      claudeConfigPath: paths.claudeConfigPath,
       updateManager,
       onNudgeWorker: () => worker.nudge(),
       env: process.env,

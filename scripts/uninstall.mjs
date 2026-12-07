@@ -10,6 +10,10 @@ async function main() {
     options: {
       home: { type: 'string' },
       'codex-home': { type: 'string' },
+      'claude-config': { type: 'string' },
+      claude: { type: 'boolean' },
+      'with-claude': { type: 'boolean' },
+      'skip-claude': { type: 'boolean', default: false },
       'keep-settings': { type: 'boolean', default: false },
       'skip-codex': { type: 'boolean', default: false },
       json: { type: 'boolean', default: false }
@@ -20,8 +24,10 @@ async function main() {
   const result = await uninstallBridgePlugin({
     ...(typeof values.home === 'string' ? { home: values.home } : {}),
     ...(typeof values['codex-home'] === 'string' ? { codexHome: values['codex-home'] } : {}),
+    ...(typeof values['claude-config'] === 'string' ? { claudeConfigPath: values['claude-config'] } : {}),
     purge: !values['keep-settings'],
-    skipCodex: Boolean(values['skip-codex'])
+    skipCodex: Boolean(values['skip-codex']),
+    skipClaude: Boolean(values['skip-claude'])
   });
 
   if (values.json) {
@@ -36,6 +42,9 @@ async function main() {
   );
   if (result.codex?.removed) {
     process.stdout.write('- 已从 Codex config.toml 移除 [mcp_servers.codex_bridge]。\n');
+  }
+  if (result.claude?.removed) {
+    process.stdout.write(`- 已从 Claude Code 配置移除 mcpServers.codex_bridge: ${result.claude.configPath}\n`);
   }
   if (Array.isArray(result.lockedPaths) && result.lockedPaths.length > 0) {
     process.stdout.write(

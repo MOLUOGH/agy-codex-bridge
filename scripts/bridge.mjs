@@ -2,18 +2,24 @@ import { existsSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { checkAutoAllowMcpHookPayload } from '../lib/auto-allow.mjs';
-import { formatDoctorReportText, runBridgeDoctor } from '../lib/doctor.mjs';
+import {
+  formatDoctorReportText,
+  formatPingReportText,
+  runBridgeDoctor,
+  runConnectivityPing
+} from '../lib/doctor.mjs';
 import { serveMcpStdio } from '../lib/mcp.mjs';
 import { inferHomeFromInstalledScript, resolvePaths } from '../lib/paths.mjs';
 import {
   ackNotification,
+  askCodex,
   authorizeConversation,
   bindCodexChat,
   bindConversationDirect,
   bindFromHookPayload,
   cancelTask,
   checkStopHookPayload,
-  clearHistoryTasks,
+  clearHistory,
   createBindCommand,
   getBridgeSettings,
   getNotification,
@@ -22,6 +28,7 @@ import {
   getTaskDetail,
   initializeStore,
   notifyCodex,
+  readAttachment,
   recordSidecarHeartbeat,
   reportProgress,
   submitResult,
@@ -34,7 +41,7 @@ function readVersion() {
     const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
     if (typeof pkg?.version === 'string' && pkg.version.trim()) return pkg.version.trim();
   } catch {}
-  return '0.4.0';
+  return '0.5.0-beta.1';
 }
 
 function parseCliIntegerOption(rawVal, flagName) {
@@ -65,11 +72,14 @@ async function main() {
       db: { type: 'string' },
       home: { type: 'string' },
       'codex-home': { type: 'string' },
+      'claude-config': { type: 'string' },
       agentapi: { type: 'string' },
       'codex-cli': { type: 'string' },
+      'claude-cli': { type: 'string' },
       json: { type: 'boolean', default: false },
       once: { type: 'boolean', default: false },
       stdin: { type: 'boolean', default: false },
+      prompt: { type: 'string' },
       result: { type: 'string' },
       summary: { type: 'string' },
       message: { type: 'string' },
@@ -78,6 +88,16 @@ async function main() {
       'related-task': { type: 'string' },
       conversation: { type: 'string' },
       'codex-thread': { type: 'string' },
+      'codex-session': { type: 'string' },
+      'session-mode': { type: 'string' },
+      sandbox: { type: 'string' },
+      cwd: { type: 'string' },
+      model: { type: 'string' },
+      timeout: { type: 'string' },
+      client: { type: 'string' },
+      'start-line': { type: 'string' },
+      'max-lines': { type: 'string' },
+      'no-verify-sha256': { type: 'boolean', default: false },
       mode: { type: 'string' },
       wait: { type: 'string' },
       note: { type: 'string' },
@@ -115,6 +135,9 @@ async function main() {
       + '  auto-allow-hook                 Antigravity PreToolUse MCP auto-allow hook entrypoint\n'
       + '  status                          Print JSON bridge & queue status\n'
       + '  doctor [--json]                 Run one-click dual-end environment self-check\n'
+      + '  ping [--json]                   Run fast (<3s) read-only 4-hop connectivity ping\n'
+      + '  ask-codex [<prompt>|--stdin]    Delegate a prompt/review to Codex CLI (`codex exec`)\n'
+      + '  read-attachment <id>            Read a line-paginated slice of a managed attachment\n'
       + '  task-detail <id>                Print full untruncated prompt & result for a task\n'
       + '  notify-codex --summary <text>   Send standalone notification to bound Codex chat (--related-task <id>)\n'
       + '  notification <message_id>       Query three-state notification delivery status\n'
@@ -133,6 +156,7 @@ async function main() {
   const paths = resolvePaths({
     ...(explicitHomePassed ? { home: values.home } : (inferredHome ? { home: inferredHome } : {})),
     ...(typeof values['codex-home'] === 'string' ? { codexHome: values['codex-home'] } : {}),
+    ...(typeof values['claude-config'] === 'string' ? { claudeConfigPath: values['claude-config'] } : {}),
     ...(typeof values.db === 'string' ? { dbPath: values.db } : {}),
     ...(!explicitHomePassed ? { env: process.env } : {})
   });
@@ -191,9 +215,11 @@ async function main() {
       ...(explicitHomePassed ? { home: paths.home } : (inferredHome ? { home: paths.home } : {})),
       codexHome: paths.codexHome,
       codexSqliteHome: paths.codexSqliteHome,
+      claudeConfigPath: paths.claudeConfigPath,
       dbPath,
       ...(typeof values.agentapi === 'string' ? { agentapi: values.agentapi } : {}),
       ...(typeof values['codex-cli'] === 'string' ? { codexCli: values['codex-cli'] } : {}),
+      ...(typeof values['claude-cli'] === 'string' ? { claudeCli: values['claude-cli'] } : {}),
       version,
       ...(!explicitHomePassed ? { env: process.env } : {}),
       storeOptions: baseStoreOptions
@@ -202,6 +228,30 @@ async function main() {
       printJson(report);
     } else {
       process.stdout.write(formatDoctorReportText(report));
+    }
+    if (!report.ok) {
+      process.exitCode = 1;
+    }
+    return;
+  }
+
+  if (command === 'ping') {
+    const report = runConnectivityPing({
+      ...(explicitHomePassed ? { home: paths.home } : (inferredHome ? { home: paths.home } : {})),
+      codexHome: paths.codexHome,
+      codexSqliteHome: paths.codexSqliteHome,
+      claudeConfigPath: paths.claudeConfigPath,
+      dbPath,
+      ...(typeof values.agentapi === 'string' ? { agentapi: values.agentapi } : {}),
+      ...(typeof values['codex-cli'] === 'string' ? { codexCli: values['codex-cli'] } : {}),
+      ...(typeof values['claude-cli'] === 'string' ? { claudeCli: values['claude-cli'] } : {}),
+      ...(typeof values.conversation === 'string' ? { conversation_id: values.conversation } : {}),
+      ...(!explicitHomePassed ? { env: process.env } : {})
+    });
+    if (values.json) {
+      printJson(report);
+    } else {
+      process.stdout.write(formatPingReportText(report));
     }
     if (!report.ok) {
       process.exitCode = 1;
@@ -310,6 +360,50 @@ async function main() {
     return;
   }
 
+  if (command === 'ask-codex') {
+    const promptText = values.stdin
+      ? await readStdinText()
+      : (typeof values.prompt === 'string' ? values.prompt : positionals.slice(1).join(' '));
+    const timeoutSec = values.timeout !== undefined ? parseCliIntegerOption(values.timeout, '--timeout') : undefined;
+    const res = await askCodex(dbPath, {
+      prompt: promptText,
+      ...(typeof values.title === 'string' ? { title: values.title } : {}),
+      ...(typeof values.conversation === 'string' ? { conversation_id: values.conversation } : {}),
+      ...(typeof values['session-mode'] === 'string' ? { session_mode: values['session-mode'] } : {}),
+      ...(typeof values.sandbox === 'string' ? { sandbox: values.sandbox } : {}),
+      ...(typeof values.cwd === 'string' ? { cwd: values.cwd } : {}),
+      ...(typeof values['codex-session'] === 'string' ? { codex_session_id: values['codex-session'] } : {}),
+      ...(typeof values.model === 'string' ? { model: values.model } : {}),
+      ...(timeoutSec !== undefined ? { timeout_seconds: timeoutSec } : {})
+    }, {
+      ...baseStoreOptions,
+      ...(typeof values['codex-cli'] === 'string' ? { codexCli: values['codex-cli'] } : {})
+    });
+    printJson(res);
+    if (!res.ok) {
+      process.exitCode = 1;
+    }
+    return;
+  }
+
+  if (command === 'read-attachment') {
+    const attId = positionals[1];
+    if (!attId) throw new Error('Usage: bridge.mjs read-attachment <attachment_id> [--start-line N] [--max-lines N]');
+    const startLine = values['start-line'] !== undefined
+      ? parseCliIntegerOption(values['start-line'], '--start-line')
+      : undefined;
+    const maxLines = values['max-lines'] !== undefined
+      ? parseCliIntegerOption(values['max-lines'], '--max-lines')
+      : undefined;
+    printJson(readAttachment(dbPath, {
+      attachment_id: attId,
+      ...(startLine !== undefined ? { start_line: startLine } : {}),
+      ...(maxLines !== undefined ? { max_lines: maxLines } : {}),
+      verify_sha256: !values['no-verify-sha256']
+    }));
+    return;
+  }
+
   if (command === 'notify-codex') {
     const summaryText = typeof values.summary === 'string'
       ? values.summary
@@ -410,7 +504,7 @@ async function main() {
   if (command === 'clear-history') {
     const convId = positionals[1];
     printJson(
-      clearHistoryTasks(dbPath, {
+      clearHistory(dbPath, {
         conversation_id: convId || undefined,
         only_done: Boolean(values['only-done'])
       }, baseStoreOptions)
