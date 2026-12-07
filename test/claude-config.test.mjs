@@ -7,6 +7,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -575,7 +576,11 @@ test('audit regressions [MEDIUM-1, MEDIUM-2, MEDIUM-3, MEDIUM-6]: v0.4.0->v0.5.0
     );
     assert.equal(psRelRun.status, 0, psRelRun.stderr || psRelRun.stdout);
     const restoredCwd = psRelRun.stdout.trim().split(/\r?\n/).pop().trim();
-    assert.equal(restoredCwd.toLowerCase(), callerWorkDir.toLowerCase(), 'install.ps1 Uninstall must restore original caller CWD');
+    assert.equal(
+      realpathSync.native(restoredCwd).toLowerCase(),
+      realpathSync.native(callerWorkDir).toLowerCase(),
+      'install.ps1 Uninstall must restore original caller CWD'
+    );
   } else {
     const shRelRun = spawnSync(
       'sh',

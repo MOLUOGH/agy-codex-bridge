@@ -1222,10 +1222,19 @@ test('doctor Connectivity Ping (runConnectivityPing & bridge.mjs ping): <3s read
   const cjkNpmDir = join(dir, '中文用户_npm');
   const cjkCodexPkgDir = join(cjkNpmDir, 'node_modules', '@openai', 'codex', 'bin');
   mkdirSync(cjkCodexPkgDir, { recursive: true });
+  const mockWinNodeExe = join(cjkNpmDir, 'node.exe');
+  writeFileSync(mockWinNodeExe, 'MZ', 'utf8');
   writeFileSync(join(cjkCodexPkgDir, 'codex.js'), 'console.log("codex-cli 0.175.0-cjk");\n', 'utf8');
   writeFileSync(
     join(cjkNpmDir, 'codex.cmd'),
     '@ECHO off\r\n"%~dp0\\node_modules\\@openai\\codex\\bin\\codex.js" %*\r\n',
+    'utf8'
+  );
+  const winSimCodexHome = join(dir, 'win-sim-codex');
+  mkdirSync(winSimCodexHome, { recursive: true });
+  writeFileSync(
+    join(winSimCodexHome, 'config.toml'),
+    `[mcp_servers.codex_bridge]\ncommand = ${JSON.stringify(mockWinNodeExe)}\nargs = [${JSON.stringify(join(inst.installDir, 'scripts', 'bridge.mjs'))}, "mcp", "codex"]\n`,
     'utf8'
   );
 
@@ -1251,17 +1260,29 @@ test('doctor Connectivity Ping (runConnectivityPing & bridge.mjs ping): <3s read
     if (/reg\.exe$/i.test(cmd)) {
       return makeMockChild(1, '');
     }
+    if (/node\.exe$/i.test(cmd)) {
+      return spawn(process.execPath, args, {
+        ...opts,
+        env: { ...process.env, ...(opts?.env || {}), ELECTRON_RUN_AS_NODE: '1' }
+      });
+    }
+    if (/cmd\.exe$/i.test(cmd)) {
+      return spawn(process.execPath, [join(cjkCodexPkgDir, 'codex.js'), '--version'], {
+        ...opts,
+        env: { ...process.env, ...(opts?.env || {}), ELECTRON_RUN_AS_NODE: '1' }
+      });
+    }
     return spawn(cmd, args, opts);
   };
 
   const cjkPing = await runConnectivityPing({
     home: join(dir, 'isolated-win-home'),
-    codexHome,
-    codexSqliteHome: codexHome,
+    codexHome: winSimCodexHome,
+    codexSqliteHome: winSimCodexHome,
     dbPath: inst.dbPath,
     claudeCli: null,
     platform: 'win32',
-    execPath: 'C:\\Node\\node.exe',
+    execPath: mockWinNodeExe,
     spawnFn: customWinSpawnFn,
     env: {
       PATH: cjkNpmDir,
